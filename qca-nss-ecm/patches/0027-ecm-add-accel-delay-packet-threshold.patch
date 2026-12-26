@@ -1,0 +1,195 @@
+From: Dante <dante@local>
+Subject: [PATCH] ecm: add packet threshold to delay acceleration and drop hot-path stop spinlock
+
+Exposes net.ecm.tcp_accel_delay_pkts (default 16) and
+net.ecm.udp_accel_delay_pkts (default 0) via sysctl to keep short-lived
+TCP/UDP flows on the Linux software forwarding path and removes the per-packet
+spin_lock_bh() around reading the front-end stopped flag.
+
+--- a/frontends/include/ecm_front_end_common.h
++++ b/frontends/include/ecm_front_end_common.h
+@@ -47,6 +47,61 @@
+  */
+ extern unsigned int ecm_front_end_conn_limit;
+ 
++extern int ecm_front_end_tcp_accel_delay_pkts;
++extern int ecm_front_end_udp_accel_delay_pkts;
++
++/*
++ * ecm_front_end_should_delay_accel()
++ *	Fast lockless gate to skip ECM processing for short-lived/handshake
++ *	TCP/UDP flows until their bidirectional packet count reaches threshold.
++ */
++static inline bool ecm_front_end_should_delay_accel(struct sk_buff *skb)
++{
++	struct nf_conn *ct;
++	enum ip_conntrack_info ctinfo;
++	struct nf_conn_acct *acct;
++	struct nf_conn_counter *counter;
++	uint8_t proto;
++	int delay_pkts;
++	u64 total_pkts;
++
++	ct = nf_ct_get(skb, &ctinfo);
++	if (unlikely(!ct || ctinfo == IP_CT_UNTRACKED)) {
++		return false;
++	}
++
++	proto = ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum;
++	if (proto == IPPROTO_TCP) {
++		delay_pkts = READ_ONCE(ecm_front_end_tcp_accel_delay_pkts);
++		if (delay_pkts <= 0) {
++			return false;
++		}
++		if (!test_bit(IPS_ASSURED_BIT, &ct->status)) {
++			return true;
++		}
++	} else if (proto == IPPROTO_UDP) {
++		delay_pkts = READ_ONCE(ecm_front_end_udp_accel_delay_pkts);
++		if (delay_pkts <= 0) {
++			return false;
++		}
++		if (!test_bit(IPS_SEEN_REPLY_BIT, &ct->status)) {
++			return true;
++		}
++	} else {
++		return false;
++	}
++
++	acct = nf_conn_acct_find(ct);
++	if (unlikely(!acct)) {
++		return false;
++	}
++
++	counter = acct->counter;
++	total_pkts = (u64)atomic64_read(&counter[IP_CT_DIR_ORIGINAL].packets) +
++		     (u64)atomic64_read(&counter[IP_CT_DIR_REPLY].packets);
++	return total_pkts < (u64)delay_pkts;
++}
++
+ #ifdef ECM_FRONT_END_FSE_ENABLE
+ /*
+  * ECM front end FSE callbacks ops.
+--- a/frontends/ecm_front_end_common.c
++++ b/frontends/ecm_front_end_common.c
+@@ -1192,6 +1192,11 @@
+ 	return ecm_front_end_denied_ports_handler(write, buffer, lenp, ppos, ecm_front_end_tcp_denied_ports, false);
+ }
+ 
++int ecm_front_end_tcp_accel_delay_pkts = 16;
++int ecm_front_end_udp_accel_delay_pkts = 0;
++static int ecm_front_end_accel_delay_min = 0;
++static int ecm_front_end_accel_delay_max = 65535;
++
+ static struct ctl_table ecm_front_end_sysctl_tbl[] = {
+ 	{
+ 		.procname	= "front_end_conn_limit",
+@@ -1223,6 +1228,24 @@
+ 		.mode		= 0644,
+ 		.proc_handler	= &ecm_front_end_tcp_denied_ports_handler,
+ 	},
++	{
++		.procname	= "tcp_accel_delay_pkts",
++		.data		= &ecm_front_end_tcp_accel_delay_pkts,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= &ecm_front_end_accel_delay_min,
++		.extra2		= &ecm_front_end_accel_delay_max,
++	},
++	{
++		.procname	= "udp_accel_delay_pkts",
++		.data		= &ecm_front_end_udp_accel_delay_pkts,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= &ecm_front_end_accel_delay_min,
++		.extra2		= &ecm_front_end_accel_delay_max,
++	},
+ };
+ 
+ /*
+--- a/frontends/cmn/ecm_ipv4.c
++++ b/frontends/cmn/ecm_ipv4.c
+@@ -1654,14 +1654,15 @@
+ 	/*
+ 	 * If operations have stopped then do not process packets
+ 	 */
+-	spin_lock_bh(&ecm_ipv4_lock);
+-	if (unlikely(ecm_front_end_ipv4_stopped)) {
+-		spin_unlock_bh(&ecm_ipv4_lock);
++	if (unlikely(READ_ONCE(ecm_front_end_ipv4_stopped))) {
+ 		DEBUG_TRACE("Front end stopped\n");
+ 		ecm_stats_v4_inc(ECM_STATS_V4_EXCEPTION_CMN, ECM_STATS_V4_EXCEPTION_FRONT_END_STOPPED);
+ 		return NF_ACCEPT;
+ 	}
+-	spin_unlock_bh(&ecm_ipv4_lock);
++
++	if (ecm_front_end_should_delay_accel(skb)) {
++		return NF_ACCEPT;
++	}
+ 
+ 	/*
+ 	 * Don't process broadcast or multicast
+@@ -1868,14 +1869,15 @@
+ 	/*
+ 	 * If operations have stopped then do not process packets
+ 	 */
+-	spin_lock_bh(&ecm_ipv4_lock);
+-	if (unlikely(ecm_front_end_ipv4_stopped)) {
+-		spin_unlock_bh(&ecm_ipv4_lock);
++	if (unlikely(READ_ONCE(ecm_front_end_ipv4_stopped))) {
+ 		DEBUG_TRACE("Front end stopped\n");
+ 		ecm_stats_v4_inc(ECM_STATS_V4_EXCEPTION_CMN, ECM_STATS_V4_EXCEPTION_BRIDGE_FRONT_END_STOPPED);
+ 		return NF_ACCEPT;
+ 	}
+-	spin_unlock_bh(&ecm_ipv4_lock);
++
++	if (ecm_front_end_should_delay_accel(skb)) {
++		return NF_ACCEPT;
++	}
+ 
+ 	/*
+ 	 * Don't process broadcast or multicast
+--- a/frontends/cmn/ecm_ipv6.c
++++ b/frontends/cmn/ecm_ipv6.c
+@@ -1618,14 +1618,15 @@
+ 	/*
+ 	 * If operations have stopped then do not process packets
+ 	 */
+-	spin_lock_bh(&ecm_ipv6_lock);
+-	if (unlikely(ecm_front_end_ipv6_stopped)) {
+-		spin_unlock_bh(&ecm_ipv6_lock);
++	if (unlikely(READ_ONCE(ecm_front_end_ipv6_stopped))) {
+ 		DEBUG_TRACE("Front end stopped\n");
+ 		ecm_stats_v6_inc(ECM_STATS_V6_EXCEPTION_CMN, ECM_STATS_V6_EXCEPTION_FRONT_END_STOPPED);
+ 		return NF_ACCEPT;
+ 	}
+-	spin_unlock_bh(&ecm_ipv6_lock);
++
++	if (ecm_front_end_should_delay_accel(skb)) {
++		return NF_ACCEPT;
++	}
+ 
+ 	/*
+ 	 * Don't process broadcast or multicast
+@@ -1841,14 +1842,15 @@
+ 	/*
+ 	 * If operations have stopped then do not process packets
+ 	 */
+-	spin_lock_bh(&ecm_ipv6_lock);
+-	if (unlikely(ecm_front_end_ipv6_stopped)) {
+-		spin_unlock_bh(&ecm_ipv6_lock);
++	if (unlikely(READ_ONCE(ecm_front_end_ipv6_stopped))) {
+ 		DEBUG_TRACE("Front end stopped\n");
+ 		ecm_stats_v6_inc(ECM_STATS_V6_EXCEPTION_CMN, ECM_STATS_V6_EXCEPTION_BRIDGE_FRONT_END_STOPPED);
+ 		return NF_ACCEPT;
+ 	}
+-	spin_unlock_bh(&ecm_ipv6_lock);
++
++	if (ecm_front_end_should_delay_accel(skb)) {
++		return NF_ACCEPT;
++	}
+ 
+ 	/*
+ 	 * Don't process broadcast or multicast
