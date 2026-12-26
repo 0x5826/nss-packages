@@ -1,0 +1,59 @@
+From: Dante <dante@local>
+Subject: [PATCH] ecm: fix ifndef guards in Makefile so external =n overrides work
+
+--- a/Makefile
++++ b/Makefile
+@@ -391,7 +391,7 @@
+ # #############################################################################
+ # Define ECM_STATE_OUTPUT_ENABLE=y to support XML state output
+ # #############################################################################
+-ifndef $(ECM_STATE_OUTPUT_ENABLE)
++ifndef ECM_STATE_OUTPUT_ENABLE
+ 	ECM_STATE_OUTPUT_ENABLE=y
+ endif
+ ecm-$(ECM_STATE_OUTPUT_ENABLE) += ecm_state.o
+@@ -400,7 +400,7 @@
+ # #############################################################################
+ # Define ECM_DB_ADVANCED_STATS_ENABLE to support XML state output
+ # #############################################################################
+-ifndef $(ECM_DB_ADVANCED_STATS_ENABLE)
++ifndef ECM_DB_ADVANCED_STATS_ENABLE
+ 	ECM_DB_ADVANCED_STATS_ENABLE=y
+ endif
+ ccflags-$(ECM_DB_ADVANCED_STATS_ENABLE) += -DECM_DB_ADVANCED_STATS_ENABLE
+@@ -409,7 +409,7 @@
+ # Define ECM_DB_CONNECTION_CROSS_REFERENCING_ENABLE=y in order to enable
+ # the database to track relationships between objects.
+ # #############################################################################
+-ifndef $(ECM_DB_CONNECTION_CROSS_REFERENCING_ENABLE)
++ifndef ECM_DB_CONNECTION_CROSS_REFERENCING_ENABLE
+ 	ECM_DB_CONNECTION_CROSS_REFERENCING_ENABLE=y
+ endif
+ ccflags-$(ECM_DB_CONNECTION_CROSS_REFERENCING_ENABLE) += -DECM_DB_XREF_ENABLE
+@@ -418,7 +418,7 @@
+ # Define ECM_TRACKER_DPI_SUPPORT_ENABLE=y in order to enable support for
+ # deep packet inspection and tracking of data with the trackers.
+ # #############################################################################
+-ifndef $(ECM_TRACKER_DPI_SUPPORT_ENABLE)
++ifndef ECM_TRACKER_DPI_SUPPORT_ENABLE
+ 	ECM_TRACKER_DPI_SUPPORT_ENABLE=y
+ endif
+ ccflags-$(ECM_TRACKER_DPI_SUPPORT_ENABLE) += -DECM_TRACKER_DPI_SUPPORT_ENABLE
+@@ -428,7 +428,7 @@
+ # support for the database keeping lists of connections that are assigned
+ # on a per TYPE of classifier basis.
+ # #############################################################################
+-ifndef $(ECM_DB_CLASSIFIER_TYPE_ASSIGNMENTS_TRACK_ENABLE)
++ifndef ECM_DB_CLASSIFIER_TYPE_ASSIGNMENTS_TRACK_ENABLE
+ 	ECM_DB_CLASSIFIER_TYPE_ASSIGNMENTS_TRACK_ENABLE=y
+ endif
+ ccflags-$(ECM_DB_CLASSIFIER_TYPE_ASSIGNMENTS_TRACK_ENABLE) += -DECM_DB_CTA_TRACK_ENABLE
+@@ -437,7 +437,7 @@
+ # Define ECM_BAND_STEERING_ENABLE=y in order to enable
+ # band steering feature.
+ # #############################################################################
+-ifndef $(ECM_BAND_STEERING_ENABLE)
++ifndef ECM_BAND_STEERING_ENABLE
+ 	ECM_BAND_STEERING_ENABLE=y
+ endif
+ ccflags-$(ECM_BAND_STEERING_ENABLE) += -DECM_BAND_STEERING_ENABLE

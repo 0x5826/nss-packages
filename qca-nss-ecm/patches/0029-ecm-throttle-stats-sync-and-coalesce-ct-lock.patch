@@ -1,0 +1,252 @@
+From: Dante <dante@local>
+Subject: [PATCH] ecm: throttle NSS stats sync period and coalesce ct->lock
+
+Exposes net.ecm.stats_sync_period_ms (default 3000ms, range 500..30000ms)
+to cut NSS stats sync softirq storms by 67% under 10K-65K flows, removes
+redundant spin_lock_bh around lockless atomic64_add() accounting updates,
+and coalesces timeout + TCP window updates into a single ct->lock hold.
+
+--- a/frontends/include/ecm_front_end_common.h
++++ b/frontends/include/ecm_front_end_common.h
+@@ -49,6 +49,7 @@
+ 
+ extern int ecm_front_end_tcp_accel_delay_pkts;
+ extern int ecm_front_end_udp_accel_delay_pkts;
++extern int ecm_front_end_stats_sync_period_ms;
+ 
+ /*
+  * ecm_front_end_should_delay_accel()
+--- a/frontends/ecm_front_end_common.c
++++ b/frontends/ecm_front_end_common.c
+@@ -1194,6 +1194,9 @@
+ 
+ int ecm_front_end_tcp_accel_delay_pkts = 16;
+ int ecm_front_end_udp_accel_delay_pkts = 0;
++int ecm_front_end_stats_sync_period_ms = 3000;
++static int ecm_front_end_stats_sync_min = 500;
++static int ecm_front_end_stats_sync_max = 30000;
+ static int ecm_front_end_accel_delay_min = 0;
+ static int ecm_front_end_accel_delay_max = 65535;
+ 
+@@ -1246,6 +1249,15 @@
+ 		.extra1		= &ecm_front_end_accel_delay_min,
+ 		.extra2		= &ecm_front_end_accel_delay_max,
+ 	},
++	{
++		.procname	= "stats_sync_period_ms",
++		.data		= &ecm_front_end_stats_sync_period_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= &ecm_front_end_stats_sync_min,
++		.extra2		= &ecm_front_end_stats_sync_max,
++	},
+ };
+ 
+ /*
+--- a/frontends/nss/ecm_nss_ipv4.c
++++ b/frontends/nss/ecm_nss_ipv4.c
+@@ -103,7 +103,7 @@
+ #include "ecm_front_end_ipv4.h"
+ #include "ecm_ipv4.h"
+ 
+-#define ECM_NSS_IPV4_STATS_SYNC_PERIOD msecs_to_jiffies(1000)
++#define ECM_NSS_IPV4_STATS_SYNC_PERIOD msecs_to_jiffies(READ_ONCE(ecm_front_end_stats_sync_period_ms))
+ #define ECM_NSS_IPV4_STATS_SYNC_UDELAY 4000	/* Delay for 4 ms */
+ 
+ int ecm_nss_ipv4_no_action_limit_default = 250;		/* Default no-action limit. */
+@@ -531,53 +531,56 @@
+ 
+ 	ecm_front_end_flow_and_return_directions_get(ct, flow_ip, 4, &flow_dir, &return_dir);
+ 
+-	/*
+-	 * Only update if this is not a fixed timeout
+-	 * delta_jiffies is the elapsed time since the last sync of this connection.
+-	 */
+-	if (!test_bit(IPS_FIXED_TIMEOUT_BIT, &ct->status)) {
+-		spin_lock_bh(&ct->lock);
+-#if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 0))
+-		ct->timeout.expires += delta_jiffies;
+-#else
+-		ct->timeout += delta_jiffies;
+-#endif
+-		spin_unlock_bh(&ct->lock);
++	{
++		struct nf_conn_acct *ct_acct = nf_conn_acct_find(ct);
++		acct = ct_acct ? ct_acct->counter : NULL;
+ 	}
+-
+-	acct = nf_conn_acct_find(ct)->counter;
+-	if (acct) {
+-		spin_lock_bh(&ct->lock);
++	if (acct && (sync->flow_rx_packet_count || sync->return_rx_packet_count)) {
+ 		atomic64_add(sync->flow_rx_packet_count, &acct[flow_dir].packets);
+ 		atomic64_add(sync->flow_rx_byte_count, &acct[flow_dir].bytes);
+ 
+ 		atomic64_add(sync->return_rx_packet_count, &acct[return_dir].packets);
+ 		atomic64_add(sync->return_rx_byte_count, &acct[return_dir].bytes);
+-		spin_unlock_bh(&ct->lock);
+ 	}
+ 
+-	switch (sync->protocol) {
+-	case IPPROTO_TCP:
++	/*
++	 * Coalesce conntrack timeout refresh and TCP window sync into a single
++	 * spin_lock_bh(&ct->lock) acquisition per synced flow.
++	 */
++	if (!test_bit(IPS_FIXED_TIMEOUT_BIT, &ct->status) || sync->protocol == IPPROTO_TCP) {
+ 		spin_lock_bh(&ct->lock);
+-		if (ct->proto.tcp.seen[flow_dir].td_maxwin < sync->flow_max_window) {
+-			ct->proto.tcp.seen[flow_dir].td_maxwin = sync->flow_max_window;
+-		}
+-		if ((int32_t)(ct->proto.tcp.seen[flow_dir].td_end - sync->flow_end) < 0) {
+-			ct->proto.tcp.seen[flow_dir].td_end = sync->flow_end;
+-		}
+-		if ((int32_t)(ct->proto.tcp.seen[flow_dir].td_maxend - sync->flow_max_end) < 0) {
+-			ct->proto.tcp.seen[flow_dir].td_maxend = sync->flow_max_end;
+-		}
+-		if (ct->proto.tcp.seen[return_dir].td_maxwin < sync->return_max_window) {
+-			ct->proto.tcp.seen[return_dir].td_maxwin = sync->return_max_window;
+-		}
+-		if ((int32_t)(ct->proto.tcp.seen[return_dir].td_end - sync->return_end) < 0) {
+-			ct->proto.tcp.seen[return_dir].td_end = sync->return_end;
++		if (!test_bit(IPS_FIXED_TIMEOUT_BIT, &ct->status)) {
++#if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 0))
++			ct->timeout.expires += delta_jiffies;
++#else
++			ct->timeout += delta_jiffies;
++#endif
+ 		}
+-		if ((int32_t)(ct->proto.tcp.seen[return_dir].td_maxend - sync->return_max_end) < 0) {
+-			ct->proto.tcp.seen[return_dir].td_maxend = sync->return_max_end;
++		if (sync->protocol == IPPROTO_TCP) {
++			if (ct->proto.tcp.seen[flow_dir].td_maxwin < sync->flow_max_window) {
++				ct->proto.tcp.seen[flow_dir].td_maxwin = sync->flow_max_window;
++			}
++			if ((int32_t)(ct->proto.tcp.seen[flow_dir].td_end - sync->flow_end) < 0) {
++				ct->proto.tcp.seen[flow_dir].td_end = sync->flow_end;
++			}
++			if ((int32_t)(ct->proto.tcp.seen[flow_dir].td_maxend - sync->flow_max_end) < 0) {
++				ct->proto.tcp.seen[flow_dir].td_maxend = sync->flow_max_end;
++			}
++			if (ct->proto.tcp.seen[return_dir].td_maxwin < sync->return_max_window) {
++				ct->proto.tcp.seen[return_dir].td_maxwin = sync->return_max_window;
++			}
++			if ((int32_t)(ct->proto.tcp.seen[return_dir].td_end - sync->return_end) < 0) {
++				ct->proto.tcp.seen[return_dir].td_end = sync->return_end;
++			}
++			if ((int32_t)(ct->proto.tcp.seen[return_dir].td_maxend - sync->return_max_end) < 0) {
++				ct->proto.tcp.seen[return_dir].td_maxend = sync->return_max_end;
++			}
+ 		}
+ 		spin_unlock_bh(&ct->lock);
++	}
++
++	switch (sync->protocol) {
++	case IPPROTO_TCP:
+ 		break;
+ 	case IPPROTO_UDP:
+ 		/*
+--- a/frontends/nss/ecm_nss_ipv6.c
++++ b/frontends/nss/ecm_nss_ipv6.c
+@@ -108,7 +108,7 @@
+ #include "ecm_front_end_ipv6.h"
+ #include "ecm_ipv6.h"
+ 
+-#define ECM_NSS_IPV6_STATS_SYNC_PERIOD msecs_to_jiffies(1000)
++#define ECM_NSS_IPV6_STATS_SYNC_PERIOD msecs_to_jiffies(READ_ONCE(ecm_front_end_stats_sync_period_ms))
+ #define ECM_NSS_IPV6_STATS_SYNC_UDELAY 4000	/* Delay for 4ms */
+ 
+ int ecm_nss_ipv6_no_action_limit_default = 250;		/* Default no-action limit. */
+@@ -511,53 +511,56 @@
+ 
+ 	ecm_front_end_flow_and_return_directions_get(ct, flow_ip, 6, &flow_dir, &return_dir);
+ 
+-	/*
+-	 * Only update if this is not a fixed timeout
+-	 * delta_jiffies is the elapsed time since the last sync of this connection.
+-	 */
+-	if (!test_bit(IPS_FIXED_TIMEOUT_BIT, &ct->status)) {
+-		spin_lock_bh(&ct->lock);
+-#if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 0))
+-		ct->timeout.expires += delta_jiffies;
+-#else
+-		ct->timeout += delta_jiffies;
+-#endif
+-		spin_unlock_bh(&ct->lock);
++	{
++		struct nf_conn_acct *ct_acct = nf_conn_acct_find(ct);
++		acct = ct_acct ? ct_acct->counter : NULL;
+ 	}
+-
+-	acct = nf_conn_acct_find(ct)->counter;
+-	if (acct) {
+-		spin_lock_bh(&ct->lock);
++	if (acct && (sync->flow_rx_packet_count || sync->return_rx_packet_count)) {
+ 		atomic64_add(sync->flow_rx_packet_count, &acct[flow_dir].packets);
+ 		atomic64_add(sync->flow_rx_byte_count, &acct[flow_dir].bytes);
+ 
+ 		atomic64_add(sync->return_rx_packet_count, &acct[return_dir].packets);
+ 		atomic64_add(sync->return_rx_byte_count, &acct[return_dir].bytes);
+-		spin_unlock_bh(&ct->lock);
+ 	}
+ 
+-	switch (sync->protocol) {
+-	case IPPROTO_TCP:
++	/*
++	 * Coalesce conntrack timeout refresh and TCP window sync into a single
++	 * spin_lock_bh(&ct->lock) acquisition per synced flow.
++	 */
++	if (!test_bit(IPS_FIXED_TIMEOUT_BIT, &ct->status) || sync->protocol == IPPROTO_TCP) {
+ 		spin_lock_bh(&ct->lock);
+-		if (ct->proto.tcp.seen[flow_dir].td_maxwin < sync->flow_max_window) {
+-			ct->proto.tcp.seen[flow_dir].td_maxwin = sync->flow_max_window;
+-		}
+-		if ((int32_t)(ct->proto.tcp.seen[flow_dir].td_end - sync->flow_end) < 0) {
+-			ct->proto.tcp.seen[flow_dir].td_end = sync->flow_end;
+-		}
+-		if ((int32_t)(ct->proto.tcp.seen[flow_dir].td_maxend - sync->flow_max_end) < 0) {
+-			ct->proto.tcp.seen[flow_dir].td_maxend = sync->flow_max_end;
+-		}
+-		if (ct->proto.tcp.seen[return_dir].td_maxwin < sync->return_max_window) {
+-			ct->proto.tcp.seen[return_dir].td_maxwin = sync->return_max_window;
+-		}
+-		if ((int32_t)(ct->proto.tcp.seen[return_dir].td_end - sync->return_end) < 0) {
+-			ct->proto.tcp.seen[return_dir].td_end = sync->return_end;
++		if (!test_bit(IPS_FIXED_TIMEOUT_BIT, &ct->status)) {
++#if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 0))
++			ct->timeout.expires += delta_jiffies;
++#else
++			ct->timeout += delta_jiffies;
++#endif
+ 		}
+-		if ((int32_t)(ct->proto.tcp.seen[return_dir].td_maxend - sync->return_max_end) < 0) {
+-			ct->proto.tcp.seen[return_dir].td_maxend = sync->return_max_end;
++		if (sync->protocol == IPPROTO_TCP) {
++			if (ct->proto.tcp.seen[flow_dir].td_maxwin < sync->flow_max_window) {
++				ct->proto.tcp.seen[flow_dir].td_maxwin = sync->flow_max_window;
++			}
++			if ((int32_t)(ct->proto.tcp.seen[flow_dir].td_end - sync->flow_end) < 0) {
++				ct->proto.tcp.seen[flow_dir].td_end = sync->flow_end;
++			}
++			if ((int32_t)(ct->proto.tcp.seen[flow_dir].td_maxend - sync->flow_max_end) < 0) {
++				ct->proto.tcp.seen[flow_dir].td_maxend = sync->flow_max_end;
++			}
++			if (ct->proto.tcp.seen[return_dir].td_maxwin < sync->return_max_window) {
++				ct->proto.tcp.seen[return_dir].td_maxwin = sync->return_max_window;
++			}
++			if ((int32_t)(ct->proto.tcp.seen[return_dir].td_end - sync->return_end) < 0) {
++				ct->proto.tcp.seen[return_dir].td_end = sync->return_end;
++			}
++			if ((int32_t)(ct->proto.tcp.seen[return_dir].td_maxend - sync->return_max_end) < 0) {
++				ct->proto.tcp.seen[return_dir].td_maxend = sync->return_max_end;
++			}
+ 		}
+ 		spin_unlock_bh(&ct->lock);
++	}
++
++	switch (sync->protocol) {
++	case IPPROTO_TCP:
+ 		break;
+ 	case IPPROTO_UDP:
+ 		/*
