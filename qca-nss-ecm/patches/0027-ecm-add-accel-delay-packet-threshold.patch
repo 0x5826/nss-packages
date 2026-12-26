@@ -1,7 +1,7 @@
 From: Dante <dante@local>
 Subject: [PATCH] ecm: add packet threshold to delay acceleration and drop hot-path stop spinlock
 
-Exposes net.ecm.tcp_accel_delay_pkts (default 16) and
+Exposes net.ecm.tcp_accel_delay_pkts (default 256) and
 net.ecm.udp_accel_delay_pkts (default 0) via sysctl to keep short-lived
 TCP/UDP flows on the Linux software forwarding path and removes the per-packet
 spin_lock_bh() around reading the front-end stopped flag.
@@ -76,7 +76,7 @@ spin_lock_bh() around reading the front-end stopped flag.
  	return ecm_front_end_denied_ports_handler(write, buffer, lenp, ppos, ecm_front_end_tcp_denied_ports, false);
  }
  
-+int ecm_front_end_tcp_accel_delay_pkts = 16;
++int ecm_front_end_tcp_accel_delay_pkts = 256;
 +int ecm_front_end_udp_accel_delay_pkts = 0;
 +static int ecm_front_end_accel_delay_min = 0;
 +static int ecm_front_end_accel_delay_max = 65535;
