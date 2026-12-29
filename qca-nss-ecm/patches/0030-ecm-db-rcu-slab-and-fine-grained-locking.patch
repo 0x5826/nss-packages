@@ -1,0 +1,3397 @@
+From: Dante <dante@local>
+Subject: [PATCH] ecm_db: optimize lookups with covering key, RCU, SLUB caches and fine-grained locking
+
+Consolidates ECM database hot-path optimizations into a single maintainable patch:
+- Cache-Line-0 canonical 5-tuple covering key with symmetric jhash_3words/jhash2,
+  256B-packed mapping layout, SLAB_HWCACHE_ALIGN kmem_cache pools (conn/mapping/
+  host/node), and lockless debugfs hash_stats telemetry.
+- Lockless RCU hash lookups (hlist_head/hlist_node + call_rcu + rcu_barrier on
+  module exit) with atomic reference counts across connection (5-tuple & serial),
+  mapping, host, and node tables.
+- Decoupled ecm_db_timer_lock (with lockless same-second touch fast path) and
+  ecm_db_stats_lock, atomic global/protocol/serial counters, and lockless atomic
+  iface reference fast-deref.
+- Per-connection spinlock_t lock (1024B exact 16x64B cache-line alignment) for
+  private classifiers/interfaces/regeneration/flags, lockless regen & notifier
+  READ_ONCE gates, and 256-bucket striped insert locks replacing global
+  ecm_ipv4_lock on connection and mapping creation.
+
+--- a/ecm_conntrack_notifier.c
++++ b/ecm_conntrack_notifier.c
+@@ -345,13 +345,10 @@
+ 	/*
+ 	 * If operations have stopped then do not process event
+ 	 */
+-	spin_lock_bh(&ecm_conntrack_notifier_lock);
+-	if (unlikely(ecm_conntrack_notifier_stopped)) {
++	if (unlikely(READ_ONCE(ecm_conntrack_notifier_stopped))) {
+ 		DEBUG_WARN("Ignoring event - stopped\n");
+-		spin_unlock_bh(&ecm_conntrack_notifier_lock);
+ 		return NOTIFY_DONE;
+ 	}
+-	spin_unlock_bh(&ecm_conntrack_notifier_lock);
+ 
+ 	if (!ct) {
+ 		DEBUG_WARN("Error: no ct\n");
+@@ -414,7 +411,7 @@
+  */
+ void ecm_conntrack_notifier_stop(int num)
+ {
+-	ecm_conntrack_notifier_stopped = num;
++	WRITE_ONCE(ecm_conntrack_notifier_stopped, num);
+ }
+ EXPORT_SYMBOL(ecm_conntrack_notifier_stop);
+ 
+--- a/ecm_db/ecm_db.c
++++ b/ecm_db/ecm_db.c
+@@ -526,7 +526,7 @@
+ 	DEBUG_INFO("ECM DB Module exit\n");
+ 
+ 	spin_lock_bh(&ecm_db_lock);
+-	ecm_db_terminate_pending = true;
++	WRITE_ONCE(ecm_db_terminate_pending, true);
+ 	spin_unlock_bh(&ecm_db_lock);
+ 
+ 	/*
+@@ -549,6 +549,11 @@
+ 	}
+ 
+ 	/*
++	 * Wait for all deferred RCU frees to finish before destroying slab caches and tables.
++	 */
++	rcu_barrier();
++
++	/*
+ 	 * Free the database.
+ 	 */
+ 	ecm_db_node_exit();
+--- a/ecm_db/ecm_db.h
++++ b/ecm_db/ecm_db.h
+@@ -29,6 +29,24 @@
+ #include "ecm_db_multicast.h"
+ #include "ecm_db_timer.h"
+ 
++/*
++ * ecm_db_atomic_dec_unless_one()
++ *	Lockless fast-path refcount decrement when refs > 1.
++ *	Returns the new refcount (>= 1) on success, or 0 if refs == 1
++ *	(caller must then take ecm_db_lock before dropping the final ref).
++ */
++static inline int ecm_db_atomic_dec_unless_one(atomic_t *v)
++{
++	int c = atomic_read(v);
++
++	do {
++		if (unlikely(c <= 1)) {
++			return 0;
++		}
++	} while (!atomic_try_cmpxchg(v, &c, c - 1));
++	return c - 1;
++}
++
+ extern spinlock_t ecm_db_lock;
+ 
+ /*
+--- a/ecm_db/ecm_db_connection.c
++++ b/ecm_db/ecm_db_connection.c
+@@ -27,6 +27,8 @@
+ #include <linux/debugfs.h>
+ #include <linux/pkt_sched.h>
+ #include <linux/string.h>
++#include <linux/slab.h>
++#include <linux/rculist.h>
+ #include <linux/random.h>
+ #include <net/route.h>
+ #include <net/ip.h>
+@@ -91,22 +93,28 @@
+  * Connection hash table
+  */
+ #define ECM_DB_CONNECTION_HASH_SLOTS 32768
+-static struct ecm_db_connection_instance **ecm_db_connection_table;
++static struct hlist_head *ecm_db_connection_table;
+ 						/* Slots of the connection hash table */
+ static int *ecm_db_connection_table_lengths;
+ 						/* Tracks how long each chain is */
+-static int ecm_db_connection_count = 0;		/* Number of connections allocated */
++static atomic_t ecm_db_connection_count = ATOMIC_INIT(0);	/* Number of connections allocated */
++static DEFINE_SPINLOCK(ecm_db_stats_lock);
++static struct kmem_cache *ecm_db_connection_cache;
++
++#define ECM_DB_INSERT_LOCK_BUCKETS 256
++static spinlock_t ecm_db_conn_insert_locks[ECM_DB_INSERT_LOCK_BUCKETS];
++static spinlock_t ecm_db_mapping_insert_locks[ECM_DB_INSERT_LOCK_BUCKETS];
+ 
+ /*
+  * Connection serial number hash table
+  */
+ #define ECM_DB_CONNECTION_SERIAL_HASH_SLOTS 32768
+-struct ecm_db_connection_instance **ecm_db_connection_serial_table;
++struct hlist_head *ecm_db_connection_serial_table;
+ 						/* Slots of the connection serial hash table */
+ int *ecm_db_connection_serial_table_lengths;
+ 						/* Tracks how long each chain is */
+ 
+-static int ecm_db_connection_serial = 0;	/* Serial number - ensures each connection has a unique serial number.
++static atomic_t ecm_db_connection_serial = ATOMIC_INIT(0);	/* Serial number - ensures each connection has a unique serial number.
+ 						 * Serial numbers are used mainly by classifiers that keep their own state
+ 						 * and can 'link' their state to the right connection using a serial number.
+ 						 * The serial number is also used as a soft linkage to other subsystems such as NA.
+@@ -116,7 +124,7 @@
+  * Simple stats
+  */
+ #define ECM_DB_PROTOCOL_COUNT 256
+-static int ecm_db_connection_count_by_protocol[ECM_DB_PROTOCOL_COUNT];	/* Each IP protocol has its own count */
++static atomic_t ecm_db_connection_count_by_protocol[ECM_DB_PROTOCOL_COUNT];	/* Each IP protocol has its own count */
+ 
+ /*
+  * Connection state validity
+@@ -153,7 +161,7 @@
+  */
+ int _ecm_db_connection_count_get(void)
+ {
+-	return ecm_db_connection_count;
++	return atomic_read(&ecm_db_connection_count);
+ }
+ 
+ /*
+@@ -162,12 +170,7 @@
+  */
+ int ecm_db_connection_count_get(void)
+ {
+-	int count;
+-
+-	spin_lock_bh(&ecm_db_lock);
+-	count = ecm_db_connection_count;
+-	spin_unlock_bh(&ecm_db_lock);
+-	return count;
++	return atomic_read(&ecm_db_connection_count);
+ }
+ EXPORT_SYMBOL(ecm_db_connection_count_get);
+ 
+@@ -177,13 +180,8 @@
+  */
+ int ecm_db_connection_count_by_protocol_get(int protocol)
+ {
+-	int count;
+-
+ 	DEBUG_ASSERT((protocol >= 0) && (protocol < ECM_DB_PROTOCOL_COUNT), "Bad protocol: %d\n", protocol);
+-	spin_lock_bh(&ecm_db_lock);
+-	count = ecm_db_connection_count_by_protocol[protocol];
+-	spin_unlock_bh(&ecm_db_lock);
+-	return count;
++	return atomic_read(&ecm_db_connection_count_by_protocol[protocol]);
+ }
+ EXPORT_SYMBOL(ecm_db_connection_count_by_protocol_get);
+ 
+@@ -194,10 +192,7 @@
+ void ecm_db_connection_l2_encap_proto_set(struct ecm_db_connection_instance *ci, uint16_t l2_encap_proto)
+ {
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+-
+-	spin_lock_bh(&ecm_db_lock);
+-	ci->l2_encap_proto = l2_encap_proto;
+-	spin_unlock_bh(&ecm_db_lock);
++	WRITE_ONCE(ci->l2_encap_proto, l2_encap_proto);
+ }
+ 
+ /*
+@@ -206,14 +201,8 @@
+  */
+ uint16_t ecm_db_connection_l2_encap_proto_get(struct ecm_db_connection_instance *ci)
+ {
+-	uint16_t proto;
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+-
+-	spin_lock_bh(&ecm_db_lock);
+-	proto = ci->l2_encap_proto;
+-	spin_unlock_bh(&ecm_db_lock);
+-
+-	return proto;
++	return READ_ONCE(ci->l2_encap_proto);
+ }
+ 
+ /*
+@@ -223,11 +212,7 @@
+ void ecm_db_connection_mark_set(struct ecm_db_connection_instance *ci, uint32_t mark)
+ {
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+-
+-	spin_lock_bh(&ecm_db_lock);
+-	ci->mark = mark;
+-	spin_unlock_bh(&ecm_db_lock);
+-
++	WRITE_ONCE(ci->mark, mark);
+ }
+ 
+ /*
+@@ -238,9 +223,9 @@
+ {
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ci->lock);
+ 	ci->flags |= flag;
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ci->lock);
+ }
+ 
+ /*
+@@ -249,14 +234,8 @@
+  */
+ uint32_t ecm_db_connection_mark_get(struct ecm_db_connection_instance *ci)
+ {
+-	uint16_t mark;
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+-
+-	spin_lock_bh(&ecm_db_lock);
+-	mark = ci->mark;
+-	spin_unlock_bh(&ecm_db_lock);
+-
+-	return mark;
++	return (uint16_t)READ_ONCE(ci->mark);
+ }
+ 
+ /*
+@@ -314,23 +293,23 @@
+ 	 * If it is not in a timer group, which means already expired, or the
+ 	 * connection has not been fully created yet. Just return 0.
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ecm_db_timer_lock);
+ 	if (ci->defunct_timer.group == ECM_DB_TIMER_GROUPS_MAX) {
+-		spin_unlock_bh(&ecm_db_lock);
++		spin_unlock_bh(&ecm_db_timer_lock);
+ 		return -1;
+ 	}
+ 
+ 	/*
+ 	 * Already expired, but not removed from the database completely.
+ 	 */
+-	expires_in = (long int)(ci->defunct_timer.timeout - ecm_db_time);
++	expires_in = (long int)(ci->defunct_timer.timeout - READ_ONCE(ecm_db_time));
+ 	if (expires_in < 0) {
+-		spin_unlock_bh(&ecm_db_lock);
++		spin_unlock_bh(&ecm_db_timer_lock);
+ 		return -1;
+ 	}
+ 
+ 	elapsed = ecm_db_timer_groups[ci->defunct_timer.group].time - expires_in;
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ecm_db_timer_lock);
+ 
+ 	return elapsed;
+ }
+@@ -387,9 +366,7 @@
+ 	ecm_db_timer_group_t tg;
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
+-	tg = ci->defunct_timer.group;
+-	spin_unlock_bh(&ecm_db_lock);
++	tg = READ_ONCE(ci->defunct_timer.group);
+ 	return tg;
+ }
+ EXPORT_SYMBOL(ecm_db_connection_timer_group_get);
+@@ -415,9 +392,9 @@
+ 	 * this means that the connection is timed out and already in defunct process.
+ 	 * So, we needn't destroy the connection any more.
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ecm_db_timer_lock);
+ 	if (ci->defunct_timer.group == ECM_DB_TIMER_GROUPS_MAX) {
+-		spin_unlock_bh(&ecm_db_lock);
++		spin_unlock_bh(&ecm_db_timer_lock);
+ 		return;
+ 	}
+ 
+@@ -431,12 +408,12 @@
+ 	 */
+ 	if (ret || ECM_FRONT_END_ACCELERATION_FAILED(accel_mode)) {
+ 		_ecm_db_timer_group_entry_remove(&ci->defunct_timer);
+-		spin_unlock_bh(&ecm_db_lock);
++		spin_unlock_bh(&ecm_db_timer_lock);
+ 		ecm_db_connection_deref(ci);
+ 		return;
+ 	}
+ 
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ecm_db_timer_lock);
+ }
+ EXPORT_SYMBOL(ecm_db_connection_make_defunct);
+ 
+@@ -452,7 +429,7 @@
+ 
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed\n", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ecm_db_stats_lock);
+ 
+ 	if (is_from) {
+ 		/*
+@@ -494,7 +471,7 @@
+ 			ci->interfaces[ECM_DB_OBJ_DIR_TO][i]->from_packet_total += packets;
+ 		}
+ #endif
+-		spin_unlock_bh(&ecm_db_lock);
++		spin_unlock_bh(&ecm_db_stats_lock);
+ 		return;
+ 	}
+ 
+@@ -537,7 +514,7 @@
+ 		ci->interfaces[ECM_DB_OBJ_DIR_FROM][i]->from_packet_total += packets;
+ 	}
+ #endif
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ecm_db_stats_lock);
+ }
+ EXPORT_SYMBOL(ecm_db_connection_data_totals_update);
+ 
+@@ -555,7 +532,7 @@
+ 		/*
+ 		 * Update dropped totals sent by the FROM side
+ 		 */
+-		spin_lock_bh(&ecm_db_lock);
++		spin_lock_bh(&ecm_db_stats_lock);
+ 		ci->from_data_total_dropped += size;
+ 		ci->from_packet_total_dropped += packets;
+ #ifdef ECM_DB_ADVANCED_STATS_ENABLE
+@@ -574,14 +551,14 @@
+ 			ci->interfaces[ECM_DB_OBJ_DIR_FROM][i]->to_packet_total_dropped += packets;
+ 		}
+ #endif
+-		spin_unlock_bh(&ecm_db_lock);
++		spin_unlock_bh(&ecm_db_stats_lock);
+ 		return;
+ 	}
+ 
+ 	/*
+ 	 * Update dropped totals sent by the TO side of this connection
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ecm_db_stats_lock);
+ 	ci->to_data_total_dropped += size;
+ 	ci->to_packet_total_dropped += packets;
+ #ifdef ECM_DB_ADVANCED_STATS_ENABLE
+@@ -600,7 +577,7 @@
+ 		ci->interfaces[ECM_DB_OBJ_DIR_TO][i]->to_packet_total_dropped += packets;
+ 	}
+ #endif
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ecm_db_stats_lock);
+ }
+ EXPORT_SYMBOL(ecm_db_connection_data_totals_update_dropped);
+ 
+@@ -615,7 +592,7 @@
+ {
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ecm_db_stats_lock);
+ 	if (from_data_total) {
+ 		*from_data_total = ci->from_data_total;
+ 	}
+@@ -640,7 +617,7 @@
+ 	if (to_packet_total_dropped) {
+ 		*to_packet_total_dropped = ci->to_packet_total_dropped;
+ 	}
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ecm_db_stats_lock);
+ }
+ EXPORT_SYMBOL(ecm_db_connection_data_stats_get);
+ 
+@@ -710,9 +687,9 @@
+ {
+ 	int mtu;
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ci->lock);
+ 	mtu = ci->node[dir]->iface->mtu;
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ci->lock);
+ 	return mtu;
+ }
+ EXPORT_SYMBOL(ecm_db_connection_iface_mtu_get);
+@@ -726,9 +703,9 @@
+ 	ecm_db_iface_type_t type;
+ 
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ci->lock);
+ 	type = ci->node[dir]->iface->type;
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ci->lock);
+ 	return type;
+ }
+ EXPORT_SYMBOL(ecm_db_connection_iface_type_get);
+@@ -739,13 +716,8 @@
+  */
+ uint16_t ecm_db_connection_regeneration_occurrances_get(struct ecm_db_connection_instance *ci)
+ {
+-	uint16_t occurances;
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+-
+-	spin_lock_bh(&ecm_db_lock);
+-	occurances = ci->regen_occurances;
+-	spin_unlock_bh(&ecm_db_lock);
+-	return occurances;
++	return READ_ONCE(ci->regen_occurances);
+ }
+ EXPORT_SYMBOL(ecm_db_connection_regeneration_occurrances_get);
+ 
+@@ -757,7 +729,7 @@
+ {
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ci->lock);
+ 
+ 	DEBUG_ASSERT(ci->regen_in_progress, "%px: Bad call", ci);
+ 	DEBUG_ASSERT(ci->regen_required > 0, "%px: Bad call", ci);
+@@ -769,7 +741,7 @@
+ 	ci->regen_required--;
+ 	ci->regen_in_progress = false;
+ 	ci->regen_success++;
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ci->lock);
+ }
+ EXPORT_SYMBOL(ecm_db_connection_regeneration_completed);
+ 
+@@ -781,7 +753,7 @@
+ {
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ci->lock);
+ 
+ 	DEBUG_ASSERT(ci->regen_in_progress, "%px: Bad call", ci);
+ 	DEBUG_ASSERT(ci->regen_required > 0, "%px: Bad call", ci);
+@@ -792,7 +764,7 @@
+ 	 */
+ 	ci->regen_in_progress = false;
+ 	ci->regen_fail++;
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ci->lock);
+ }
+ EXPORT_SYMBOL(ecm_db_connection_regeneration_failed);
+ 
+@@ -806,47 +778,31 @@
+  */
+ bool ecm_db_connection_regeneration_required_check(struct ecm_db_connection_instance *ci)
+ {
+-	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
++	uint16_t global_gen;
+ 
+-	/*
+-	 * Check the global generation counter for changes
+-	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	if (ci->generation != ecm_db_connection_generation) {
+-		/*
+-		 * Re-generation is needed
+-		 */
+-		ci->regen_occurances++;
+-		ci->regen_required++;
++	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+ 
+-		/*
+-		 * Record that we have seen this change
+-		 */
+-		ci->generation = ecm_db_connection_generation;
++	global_gen = READ_ONCE(ecm_db_connection_generation);
++	if (likely(READ_ONCE(ci->generation) == global_gen &&
++		   READ_ONCE(ci->regen_required) == 0)) {
++		return false;
+ 	}
+ 
+-	/*
+-	 * If re-generation is in progress then something is handling re-generation already
+-	 * so we tell the caller that it cannot handle re-generation.
+-	 */
+-	if (ci->regen_in_progress) {
+-		spin_unlock_bh(&ecm_db_lock);
+-		return false;
++	spin_lock_bh(&ci->lock);
++	global_gen = READ_ONCE(ecm_db_connection_generation);
++	if (ci->generation != global_gen) {
++		WRITE_ONCE(ci->regen_occurances, ci->regen_occurances + 1);
++		WRITE_ONCE(ci->regen_required, ci->regen_required + 1);
++		WRITE_ONCE(ci->generation, global_gen);
+ 	}
+ 
+-	/*
+-	 * Is re-generation required?
+-	 */
+-	if (ci->regen_required == 0) {
+-		spin_unlock_bh(&ecm_db_lock);
++	if (ci->regen_in_progress || ci->regen_required == 0) {
++		spin_unlock_bh(&ci->lock);
+ 		return false;
+ 	}
+ 
+-	/*
+-	 * Flag that re-generation is in progress and tell the caller to handle re-generation
+-	 */
+ 	ci->regen_in_progress = true;
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ci->lock);
+ 	return true;
+ }
+ EXPORT_SYMBOL(ecm_db_connection_regeneration_required_check);
+@@ -860,30 +816,28 @@
+  */
+ bool ecm_db_connection_regeneration_required_peek(struct ecm_db_connection_instance *ci)
+ {
+-	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
++	uint16_t global_gen;
+ 
+-	spin_lock_bh(&ecm_db_lock);
++	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+ 
+-	/*
+-	 * Check the global generation counter for changes (record any change now)
+-	 */
+-	if (ci->generation != ecm_db_connection_generation) {
+-		/*
+-		 * Re-generation is needed, flag the connection as needing re-generation now.
+-		 */
+-		ci->regen_occurances++;
+-		ci->regen_required++;
++	global_gen = READ_ONCE(ecm_db_connection_generation);
++	if (likely(READ_ONCE(ci->generation) == global_gen &&
++		   READ_ONCE(ci->regen_required) == 0)) {
++		return false;
++	}
+ 
+-		/*
+-		 * Record that we have seen this change
+-		 */
+-		ci->generation = ecm_db_connection_generation;
++	spin_lock_bh(&ci->lock);
++	global_gen = READ_ONCE(ecm_db_connection_generation);
++	if (ci->generation != global_gen) {
++		WRITE_ONCE(ci->regen_occurances, ci->regen_occurances + 1);
++		WRITE_ONCE(ci->regen_required, ci->regen_required + 1);
++		WRITE_ONCE(ci->generation, global_gen);
+ 	}
+ 	if (ci->regen_required == 0) {
+-		spin_unlock_bh(&ecm_db_lock);
++		spin_unlock_bh(&ci->lock);
+ 		return false;
+ 	}
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ci->lock);
+ 	return true;
+ }
+ EXPORT_SYMBOL(ecm_db_connection_regeneration_required_peek);
+@@ -899,10 +853,10 @@
+ {
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ci->lock);
+ 	ci->regen_occurances++;
+ 	ci->regen_required++;
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ci->lock);
+ }
+ EXPORT_SYMBOL(ecm_db_connection_regeneration_needed);
+ 
+@@ -913,7 +867,7 @@
+ void ecm_db_regeneration_needed(void)
+ {
+ 	spin_lock_bh(&ecm_db_lock);
+-	ecm_db_connection_generation++;
++	WRITE_ONCE(ecm_db_connection_generation, ecm_db_connection_generation + 1);
+ 	spin_unlock_bh(&ecm_db_lock);
+ }
+ EXPORT_SYMBOL(ecm_db_regeneration_needed);
+@@ -1011,10 +965,10 @@
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+ 	DEBUG_TRACE("%px: ecm_db_connection_defunct_timer_remove_and_set\n", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ecm_db_timer_lock);
+ 	tge = &ci->defunct_timer;
+ 	if (tge->group == tg) {
+-		spin_unlock_bh(&ecm_db_lock);
++		spin_unlock_bh(&ecm_db_timer_lock);
+ 		DEBUG_TRACE("%px: timer group is aslready equal to %d\n", ci, tg);
+ 		return;
+ 	}
+@@ -1034,7 +988,7 @@
+ 	 * Set new group
+ 	 */
+ 	_ecm_db_timer_group_entry_set(tge, tg);
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ecm_db_timer_lock);
+ 	DEBUG_TRACE("%px: New timer group is: %d\n", ci, tge->group);
+ }
+ EXPORT_SYMBOL(ecm_db_connection_defunct_timer_remove_and_set);
+@@ -1044,10 +998,11 @@
+  */
+ void _ecm_db_connection_ref(struct ecm_db_connection_instance *ci)
+ {
++	int refs;
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+-	ci->refs++;
+-	DEBUG_TRACE("%px: connection ref %d\n", ci, ci->refs);
+-	DEBUG_ASSERT(ci->refs > 0, "%px: ref wrap\n", ci);
++	refs = atomic_inc_return(&ci->refs);
++	DEBUG_TRACE("%px: connection ref %d\n", ci, refs);
++	DEBUG_ASSERT(refs > 0, "%px: ref wrap\n", ci);
+ }
+ 
+ /*
+@@ -1055,9 +1010,7 @@
+  */
+ void ecm_db_connection_ref(struct ecm_db_connection_instance *ci)
+ {
+-	spin_lock_bh(&ecm_db_lock);
+ 	_ecm_db_connection_ref(ci);
+-	spin_unlock_bh(&ecm_db_lock);
+ }
+ EXPORT_SYMBOL(ecm_db_connection_ref);
+ 
+@@ -1155,8 +1108,10 @@
+ {
+ #ifdef ECM_DB_CTA_TRACK_ENABLE
+ 	struct ecm_db_connection_classifier_type_assignment *ta;
+-#endif
+ 	DEBUG_ASSERT(spin_is_locked(&ecm_db_lock), "%px: lock is not held\n", ci);
++#else
++	DEBUG_ASSERT(spin_is_locked(&ci->lock), "%px: lock is not held\n", ci);
++#endif
+ 
+ 	/*
+ 	 * Clear the assignment.
+@@ -1207,6 +1162,14 @@
+  * ecm_db_connection_deref()
+  *	Release reference to connection.  Connection is removed from database on final deref and destroyed.
+  */
++static void ecm_db_connection_rcu_free(struct rcu_head *rcu)
++{
++	struct ecm_db_connection_instance *ci = container_of(rcu, struct ecm_db_connection_instance, rcu);
++
++	DEBUG_CLEAR_MAGIC(ci);
++	kmem_cache_free(ecm_db_connection_cache, ci);
++}
++
+ int ecm_db_connection_deref(struct ecm_db_connection_instance *ci)
+ {
+ #ifdef ECM_DB_CTA_TRACK_ENABLE
+@@ -1214,16 +1177,23 @@
+ #endif
+ 	int32_t i;
+ 	int32_t dir;
++	int refs;
++	bool was_inserted;
+ 
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", ci);
+ 
++	refs = ecm_db_atomic_dec_unless_one(&ci->refs);
++	if (likely(refs > 0)) {
++		DEBUG_TRACE("%px: connection deref %d\n", ci, refs);
++		return refs;
++	}
++
+ 	spin_lock_bh(&ecm_db_lock);
+-	ci->refs--;
+-	DEBUG_TRACE("%px: connection deref %d\n", ci, ci->refs);
+-	DEBUG_ASSERT(ci->refs >= 0, "%px: ref wrap\n", ci);
++	refs = atomic_dec_return(&ci->refs);
++	DEBUG_TRACE("%px: connection deref %d\n", ci, refs);
++	DEBUG_ASSERT(refs >= 0, "%px: ref wrap\n", ci);
+ 
+-	if (ci->refs > 0) {
+-		int refs = ci->refs;
++	if (unlikely(refs > 0)) {
+ 		spin_unlock_bh(&ecm_db_lock);
+ 		return refs;
+ 	}
+@@ -1241,7 +1211,8 @@
+ 	/*
+ 	 * Remove from database if inserted
+ 	 */
+-	if (!ci->flags & ECM_DB_CONNECTION_FLAGS_INSERTED) {
++	was_inserted = !!(ci->flags & ECM_DB_CONNECTION_FLAGS_INSERTED);
++	if (!was_inserted) {
+ 		spin_unlock_bh(&ecm_db_lock);
+ 	} else {
+ 		struct ecm_db_listener_instance *li;
+@@ -1250,36 +1221,16 @@
+ #endif
+ 
+ 		/*
+-		 * Remove it from the connection hash table
++		 * Remove it from the connection hash table (RCU-safe)
+ 		 */
+-		if (!ci->hash_prev) {
+-			DEBUG_ASSERT(ecm_db_connection_table[ci->hash_index] == ci, "%px: hash table bad\n", ci);
+-			ecm_db_connection_table[ci->hash_index] = ci->hash_next;
+-		} else {
+-			ci->hash_prev->hash_next = ci->hash_next;
+-		}
+-		if (ci->hash_next) {
+-			ci->hash_next->hash_prev = ci->hash_prev;
+-		}
+-		ci->hash_prev = NULL;
+-		ci->hash_next = NULL;
++		hlist_del_rcu(&ci->hash_node);
+ 		ecm_db_connection_table_lengths[ci->hash_index]--;
+ 		DEBUG_ASSERT(ecm_db_connection_table_lengths[ci->hash_index] >= 0, "%px: invalid table len %d\n", ci, ecm_db_connection_table_lengths[ci->hash_index]);
+ 
+ 		/*
+-		 * Remove it from the connection serial hash table
++		 * Remove it from the connection serial hash table (RCU-safe)
+ 		 */
+-		if (!ci->serial_hash_prev) {
+-			DEBUG_ASSERT(ecm_db_connection_serial_table[ci->serial_hash_index] == ci, "%px: hash table bad\n", ci);
+-			ecm_db_connection_serial_table[ci->serial_hash_index] = ci->serial_hash_next;
+-		} else {
+-			ci->serial_hash_prev->serial_hash_next = ci->serial_hash_next;
+-		}
+-		if (ci->serial_hash_next) {
+-			ci->serial_hash_next->serial_hash_prev = ci->serial_hash_prev;
+-		}
+-		ci->serial_hash_prev = NULL;
+-		ci->serial_hash_next = NULL;
++		hlist_del_rcu(&ci->serial_hash_node);
+ 		ecm_db_connection_serial_table_lengths[ci->serial_hash_index]--;
+ 		DEBUG_ASSERT(ecm_db_connection_serial_table_lengths[ci->serial_hash_index] >= 0, "%px: invalid table len %d\n", ci, ecm_db_connection_serial_table_lengths[ci->serial_hash_index]);
+ 
+@@ -1384,9 +1335,11 @@
+ 		/*
+ 		 * Decrement protocol counter stats
+ 		 */
+-		ecm_db_connection_count_by_protocol[ci->protocol]--;
+-		DEBUG_ASSERT(ecm_db_connection_count_by_protocol[ci->protocol] >= 0, "%px: Invalid protocol count %d\n", ci, ecm_db_connection_count_by_protocol[ci->protocol]);
+-
++		{
++			int _cnt = atomic_dec_return(&ecm_db_connection_count_by_protocol[ci->protocol]);
++			DEBUG_ASSERT(_cnt >= 0, "%px: Invalid protocol count\n", ci);
++			(void)_cnt;
++		}
+ 		spin_unlock_bh(&ecm_db_lock);
+ 
+ 		/*
+@@ -1493,19 +1446,23 @@
+ 	ecm_db_multicast_connection_to_interfaces_clear(ci);
+ #endif
+ 	/*
+-	 * We can now destroy the instance
++	 * Defer free via RCU if this instance was ever published in hash tables.
+ 	 */
+-	DEBUG_CLEAR_MAGIC(ci);
+-	kfree(ci);
++	if (likely(was_inserted)) {
++		call_rcu(&ci->rcu, ecm_db_connection_rcu_free);
++	} else {
++		DEBUG_CLEAR_MAGIC(ci);
++		kmem_cache_free(ecm_db_connection_cache, ci);
++	}
+ 
+ 	/*
+-	 * Decrease global connection count
++	 * Decrease global connection count (lockless atomic)
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	ecm_db_connection_count--;
+-	DEBUG_ASSERT(ecm_db_connection_count >= 0, "%px: connection count wrap\n", ci);
+-	spin_unlock_bh(&ecm_db_lock);
+-
++	{
++		int _cnt = atomic_dec_return(&ecm_db_connection_count);
++		DEBUG_ASSERT(_cnt >= 0, "%px: connection count wrap\n", ci);
++		(void)_cnt;
++	}
+ 	return 0;
+ }
+ EXPORT_SYMBOL(ecm_db_connection_deref);
+@@ -1810,34 +1767,122 @@
+ }
+ 
+ /*
+- * ecm_db_connection_generate_hash_index()
+- * 	Calculate the hash index.
+- *
+- * Note: The hash we produce is symmetric - i.e. we can swap the "from" and "to"
+- * details without generating a different hash index!
++ * ecm_db_ip_addr_cmp()
++ *	Deterministic total order over ECM ip_addr_t (word 0 first for IPv4 fast path).
+  */
+-static inline ecm_db_connection_hash_t ecm_db_connection_generate_hash_index(ip_addr_t host1_addr, uint32_t host1_port, ip_addr_t host2_addr, uint32_t host2_port, int protocol)
++static inline int ecm_db_ip_addr_cmp(const ip_addr_t a, const ip_addr_t b)
+ {
+-	uint32_t hah1;
+-	uint32_t hah2;
+-	uint32_t ht1;
+-	uint32_t hash_val;
++	if (likely(a[0] != b[0])) {
++		return (a[0] < b[0]) ? -1 : 1;
++	}
++	if (a[1] != b[1]) {
++		return (a[1] < b[1]) ? -1 : 1;
++	}
++	if (a[2] != b[2]) {
++		return (a[2] < b[2]) ? -1 : 1;
++	}
++	if (a[3] != b[3]) {
++		return (a[3] < b[3]) ? -1 : 1;
++	}
++	return 0;
++}
+ 
+-	/*
+-	 * The hash function only uses both host 1 address/port, host 2 address/port
+-	 * and protocol fields.
+-	 */
+-	ECM_IP_ADDR_HASH(hah1, host1_addr);
+-	ECM_IP_ADDR_HASH(hah2, host2_addr);
+-	ht1 = (u32)hah1 + host1_port + hah2 + host2_port + (uint32_t)protocol;
+-	hash_val = (uint32_t)jhash_1word(ht1, ecm_db_jhash_rnd);
+-	return (ecm_db_connection_hash_t)(hash_val & (ECM_DB_CONNECTION_HASH_SLOTS - 1));
++/*
++ * ecm_db_connection_key_init()
++ *	Canonicalize endpoints into (lo, hi) order and compute a symmetric 32-bit jhash2.
++ */
++static inline void ecm_db_connection_key_init(struct ecm_db_conn_tuple_key *key,
++					      const ip_addr_t host1_addr, int host1_port,
++					      const ip_addr_t host2_addr, int host2_port,
++					      int protocol)
++{
++	int cmp = ecm_db_ip_addr_cmp(host1_addr, host2_addr);
++
++	if (cmp < 0 || (cmp == 0 && host1_port <= host2_port)) {
++		__ECM_IP_ADDR_COPY_NO_CHECK(key->addr_lo, host1_addr);
++		__ECM_IP_ADDR_COPY_NO_CHECK(key->addr_hi, host2_addr);
++		key->port_lo = host1_port;
++		key->port_hi = host2_port;
++	} else {
++		__ECM_IP_ADDR_COPY_NO_CHECK(key->addr_lo, host2_addr);
++		__ECM_IP_ADDR_COPY_NO_CHECK(key->addr_hi, host1_addr);
++		key->port_lo = host2_port;
++		key->port_hi = host1_port;
++	}
++	key->protocol = protocol;
++
++	if (likely(ECM_IP_ADDR_IS_V4(key->addr_lo) && ECM_IP_ADDR_IS_V4(key->addr_hi))) {
++		key->hash_val = jhash_3words(key->addr_lo[0], key->addr_hi[0],
++					     ((u32)(u16)key->port_lo << 16) | (u16)key->port_hi,
++					     ecm_db_jhash_rnd ^ (u32)protocol);
++	} else {
++		u32 words[11] = {
++			key->addr_lo[0], key->addr_lo[1], key->addr_lo[2], key->addr_lo[3],
++			key->addr_hi[0], key->addr_hi[1], key->addr_hi[2], key->addr_hi[3],
++			(u32)key->port_lo,
++			(u32)key->port_hi,
++			(u32)protocol
++		};
++		key->hash_val = jhash2(words, 11, ecm_db_jhash_rnd);
++	}
+ }
+ 
+ /*
+  * ecm_db_connection_generate_serial_hash_index()
+  * 	Calculate the serial hash index.
+  */
++void ecm_db_connection_insert_lock(ip_addr_t host1_addr, int host1_port, ip_addr_t host2_addr, int host2_port, int protocol, uint32_t *bucket_out)
++{
++	u32 hash_val;
++
++	if (likely(ECM_IP_ADDR_IS_V4(host1_addr) && ECM_IP_ADDR_IS_V4(host2_addr))) {
++		u32 ip_lo, ip_hi;
++		int p_lo, p_hi;
++		if (host1_addr[0] < host2_addr[0] ||
++		    (host1_addr[0] == host2_addr[0] && host1_port <= host2_port)) {
++			ip_lo = host1_addr[0]; ip_hi = host2_addr[0]; p_lo = host1_port; p_hi = host2_port;
++		} else {
++			ip_lo = host2_addr[0]; ip_hi = host1_addr[0]; p_lo = host2_port; p_hi = host1_port;
++		}
++		hash_val = jhash_3words(ip_lo, ip_hi, ((u32)(u16)p_lo << 16) | (u16)p_hi,
++					ecm_db_jhash_rnd ^ (u32)protocol);
++	} else {
++		struct ecm_db_conn_tuple_key key;
++		ecm_db_connection_key_init(&key, host1_addr, host1_port, host2_addr, host2_port, protocol);
++		hash_val = key.hash_val;
++	}
++	*bucket_out = hash_val & (ECM_DB_INSERT_LOCK_BUCKETS - 1);
++	spin_lock_bh(&ecm_db_conn_insert_locks[*bucket_out]);
++}
++EXPORT_SYMBOL(ecm_db_connection_insert_lock);
++
++void ecm_db_connection_insert_unlock(uint32_t bucket)
++{
++	spin_unlock_bh(&ecm_db_conn_insert_locks[bucket]);
++}
++EXPORT_SYMBOL(ecm_db_connection_insert_unlock);
++
++void ecm_db_mapping_insert_lock(ip_addr_t addr, int port, uint32_t *bucket_out)
++{
++	u32 hash_val;
++
++	if (likely(ECM_IP_ADDR_IS_V4(addr))) {
++		hash_val = jhash_2words(addr[0], (u32)port, ecm_db_jhash_rnd);
++	} else {
++		u32 words[5] = { addr[0], addr[1], addr[2], addr[3], (u32)port };
++		hash_val = jhash2(words, 5, ecm_db_jhash_rnd);
++	}
++	*bucket_out = hash_val & (ECM_DB_INSERT_LOCK_BUCKETS - 1);
++	spin_lock_bh(&ecm_db_mapping_insert_locks[*bucket_out]);
++}
++EXPORT_SYMBOL(ecm_db_mapping_insert_lock);
++
++void ecm_db_mapping_insert_unlock(uint32_t bucket)
++{
++	spin_unlock_bh(&ecm_db_mapping_insert_locks[bucket]);
++}
++EXPORT_SYMBOL(ecm_db_mapping_insert_unlock);
++
+ static inline ecm_db_connection_serial_hash_t ecm_db_connection_generate_serial_hash_index(uint32_t serial)
+ {
+ 	uint32_t hash_val;
+@@ -1851,73 +1896,31 @@
+  *	Given a hash chain index locate the connection
+  */
+ static struct ecm_db_connection_instance *ecm_db_connection_find_and_ref_chain(ecm_db_connection_hash_t hash_index,
+-											ip_addr_t host1_addr, ip_addr_t host2_addr,
+-											int protocol, int host1_port, int host2_port)
++											const struct ecm_db_conn_tuple_key *key)
+ {
+ 	struct ecm_db_connection_instance *ci;
+ 
+ 	/*
+ 	 * Iterate the chain looking for a connection with matching details
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	ci = ecm_db_connection_table[hash_index];
+-	while (ci) {
+-		/*
+-		 * The use of unlikely() is liberally used because under fast-hit scenarios the connection would always be at the start of a chain
+-		 */
+-		if (unlikely(ci->protocol != protocol)) {
+-			goto try_next;
+-		}
+-
+-		if (unlikely(!ECM_IP_ADDR_MATCH(host1_addr, ci->mapping[ECM_DB_OBJ_DIR_FROM]->host->address))) {
+-			goto try_reverse;
+-		}
+-
+-		if (unlikely(host1_port != ci->mapping[ECM_DB_OBJ_DIR_FROM]->port)) {
+-			goto try_reverse;
+-		}
+-
+-		if (unlikely(!ECM_IP_ADDR_MATCH(host2_addr, ci->mapping[ECM_DB_OBJ_DIR_TO]->host->address))) {
+-			goto try_reverse;
+-		}
+-
+-		if (unlikely(host2_port != ci->mapping[ECM_DB_OBJ_DIR_TO]->port)) {
+-			goto try_reverse;
+-		}
+-
+-		goto connection_found;
+-
+-try_reverse:
+-		if (unlikely(!ECM_IP_ADDR_MATCH(host1_addr, ci->mapping[ECM_DB_OBJ_DIR_TO]->host->address))) {
+-			goto try_next;
+-		}
+-
+-		if (unlikely(host1_port != ci->mapping[ECM_DB_OBJ_DIR_TO]->port)) {
+-			goto try_next;
+-		}
+-
+-		if (unlikely(!ECM_IP_ADDR_MATCH(host2_addr, ci->mapping[ECM_DB_OBJ_DIR_FROM]->host->address))) {
+-			goto try_next;
+-		}
+-
+-		if (unlikely(host2_port != ci->mapping[ECM_DB_OBJ_DIR_FROM]->port)) {
+-			goto try_next;
++	rcu_read_lock();
++	hlist_for_each_entry_rcu(ci, &ecm_db_connection_table[hash_index], hash_node) {
++		if (likely(ci->key.hash_val == key->hash_val &&
++			   ci->key.protocol == key->protocol &&
++			   ci->key.port_lo == key->port_lo &&
++			   ci->key.port_hi == key->port_hi &&
++			   ECM_IP_ADDR_MATCH(key->addr_lo, ci->key.addr_lo) &&
++			   ECM_IP_ADDR_MATCH(key->addr_hi, ci->key.addr_hi))) {
++			if (likely(atomic_inc_not_zero(&ci->refs))) {
++				rcu_read_unlock();
++				DEBUG_TRACE("Connection found %px\n", ci);
++				return ci;
++			}
+ 		}
+-
+-		goto connection_found;
+-
+-try_next:
+-		ci = ci->hash_next;
+ 	}
+-	spin_unlock_bh(&ecm_db_lock);
++	rcu_read_unlock();
+ 	DEBUG_TRACE("Connection not found in hash chain\n");
+ 	return NULL;
+-
+-connection_found:
+-	_ecm_db_connection_ref(ci);
+-	spin_unlock_bh(&ecm_db_lock);
+-	DEBUG_TRACE("Connection found %px\n", ci);
+-	return ci;
+ }
+ 
+ /*
+@@ -1928,15 +1931,65 @@
+  */
+ struct ecm_db_connection_instance *ecm_db_connection_find_and_ref(ip_addr_t host1_addr, ip_addr_t host2_addr, int protocol, int host1_port, int host2_port)
+ {
+-	ecm_db_connection_hash_t hash_index;
+-
+ 	DEBUG_TRACE("Lookup connection " ECM_IP_ADDR_OCTAL_FMT ":%d <> " ECM_IP_ADDR_OCTAL_FMT ":%d protocol %d\n", ECM_IP_ADDR_TO_OCTAL(host1_addr), host1_port, ECM_IP_ADDR_TO_OCTAL(host2_addr), host2_port, protocol);
+ 
+ 	/*
+-	 * Compute the hash chain index and prepare to walk the chain
++	 * Fast path for IPv4: zero 32B stack key copy, single jhash_3words, 1-cacheline check.
+ 	 */
+-	hash_index = ecm_db_connection_generate_hash_index(host1_addr, host1_port, host2_addr, host2_port, protocol);
+-	return ecm_db_connection_find_and_ref_chain(hash_index, host1_addr, host2_addr, protocol, host1_port, host2_port);
++	if (likely(ECM_IP_ADDR_IS_V4(host1_addr) && ECM_IP_ADDR_IS_V4(host2_addr))) {
++		struct ecm_db_connection_instance *ci;
++		u32 ip_lo, ip_hi, hash_val;
++		int port_lo, port_hi;
++		ecm_db_connection_hash_t hash_index;
++
++		if (host1_addr[0] < host2_addr[0] ||
++		    (host1_addr[0] == host2_addr[0] && host1_port <= host2_port)) {
++			ip_lo = host1_addr[0];
++			ip_hi = host2_addr[0];
++			port_lo = host1_port;
++			port_hi = host2_port;
++		} else {
++			ip_lo = host2_addr[0];
++			ip_hi = host1_addr[0];
++			port_lo = host2_port;
++			port_hi = host1_port;
++		}
++
++		hash_val = jhash_3words(ip_lo, ip_hi,
++					((u32)(u16)port_lo << 16) | (u16)port_hi,
++					ecm_db_jhash_rnd ^ (u32)protocol);
++		hash_index = (ecm_db_connection_hash_t)(hash_val & (ECM_DB_CONNECTION_HASH_SLOTS - 1));
++
++		rcu_read_lock();
++		hlist_for_each_entry_rcu(ci, &ecm_db_connection_table[hash_index], hash_node) {
++			if (likely(ci->key.hash_val == hash_val &&
++				   ci->key.protocol == protocol &&
++				   ci->key.port_lo == port_lo &&
++				   ci->key.port_hi == port_hi &&
++				   ci->key.addr_lo[0] == ip_lo &&
++				   ci->key.addr_hi[0] == ip_hi &&
++				   ECM_IP_ADDR_IS_V4(ci->key.addr_lo) &&
++				   ECM_IP_ADDR_IS_V4(ci->key.addr_hi))) {
++				if (likely(atomic_inc_not_zero(&ci->refs))) {
++					rcu_read_unlock();
++					DEBUG_TRACE("Connection found %px\n", ci);
++					return ci;
++				}
++			}
++		}
++		rcu_read_unlock();
++		DEBUG_TRACE("Connection not found in hash chain\n");
++		return NULL;
++	}
++
++	{
++		struct ecm_db_conn_tuple_key key;
++		ecm_db_connection_hash_t hash_index;
++
++		ecm_db_connection_key_init(&key, host1_addr, host1_port, host2_addr, host2_port, protocol);
++		hash_index = (ecm_db_connection_hash_t)(key.hash_val & (ECM_DB_CONNECTION_HASH_SLOTS - 1));
++		return ecm_db_connection_find_and_ref_chain(hash_index, &key);
++	}
+ }
+ EXPORT_SYMBOL(ecm_db_connection_find_and_ref);
+ 
+@@ -1959,22 +2012,17 @@
+ 	/*
+ 	 * Iterate the chain looking for a connection with matching serial
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	ci = ecm_db_connection_serial_table[serial_hash_index];
+-	while (ci) {
+-		/*
+-		 * The use of likely() is used because under fast-hit scenarios the connection would always be at the start of a chain
+-		 */
++	rcu_read_lock();
++	hlist_for_each_entry_rcu(ci, &ecm_db_connection_serial_table[serial_hash_index], serial_hash_node) {
+ 		if (likely(ci->serial == serial)) {
+-			_ecm_db_connection_ref(ci);
+-			spin_unlock_bh(&ecm_db_lock);
+-			DEBUG_TRACE("Connection found %px\n", ci);
+-			return ci;
++			if (likely(atomic_inc_not_zero(&ci->refs))) {
++				rcu_read_unlock();
++				DEBUG_TRACE("Connection found %px\n", ci);
++				return ci;
++			}
+ 		}
+-
+-		ci = ci->serial_hash_next;
+ 	}
+-	spin_unlock_bh(&ecm_db_lock);
++	rcu_read_unlock();
+ 	DEBUG_TRACE("Connection not found\n");
+ 	return NULL;
+ }
+@@ -1990,10 +2038,8 @@
+ 
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed\n", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
+ 	ni = ci->node[dir];
+ 	_ecm_db_node_ref(ni);
+-	spin_unlock_bh(&ecm_db_lock);
+ 	return ni;
+ }
+ EXPORT_SYMBOL(ecm_db_connection_node_get_and_ref);
+@@ -2052,10 +2098,8 @@
+ 
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed\n", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
+ 	mi = ci->mapping[dir];
+ 	_ecm_db_mapping_ref(mi);
+-	spin_unlock_bh(&ecm_db_lock);
+ 	return mi;
+ }
+ EXPORT_SYMBOL(ecm_db_connection_mapping_get_and_ref);
+@@ -2095,7 +2139,11 @@
+ 	/*
+ 	 * Find place to insert the classifier
+ 	 */
++	#ifdef ECM_DB_CTA_TRACK_ENABLE
+ 	spin_lock_bh(&ecm_db_lock);
++#else
++	spin_lock_bh(&ci->lock);
++#endif
+ 	ca = ci->assignments;
+ 	ca_prev = NULL;
+ 	while (ca) {
+@@ -2141,7 +2189,11 @@
+ 	 * Only assigned classifiers can be added.
+ 	 */
+ 	if (new_ca_type == ECM_CLASSIFIER_TYPE_DEFAULT) {
+-		spin_unlock_bh(&ecm_db_lock);
++		#ifdef ECM_DB_CTA_TRACK_ENABLE
++	spin_unlock_bh(&ecm_db_lock);
++#else
++	spin_unlock_bh(&ci->lock);
++#endif
+ 		return;
+ 	}
+ 
+@@ -2158,7 +2210,11 @@
+ 		DEBUG_CHECK_MAGIC(ta, ECM_DB_CLASSIFIER_TYPE_ASSIGNMENT_MAGIC, "%px: magic failed, ci: %px", ta, ci);
+ 		DEBUG_ASSERT(ta->iteration_count != 0, "%px: Bad pending_unassign: type: %d, Iteration count zero\n", ci, new_ca_type);
+ 		ta->pending_unassign = false;
+-		spin_unlock_bh(&ecm_db_lock);
++		#ifdef ECM_DB_CTA_TRACK_ENABLE
++	spin_unlock_bh(&ecm_db_lock);
++#else
++	spin_unlock_bh(&ci->lock);
++#endif
+ 		return;
+ 	}
+ 
+@@ -2200,7 +2256,11 @@
+ 	tal->type_assignment_count++;
+ 	DEBUG_ASSERT(tal->type_assignment_count > 0, "Bad iteration count: %d\n", tal->type_assignment_count);
+ #endif
++	#ifdef ECM_DB_CTA_TRACK_ENABLE
+ 	spin_unlock_bh(&ecm_db_lock);
++#else
++	spin_unlock_bh(&ci->lock);
++#endif
+ }
+ EXPORT_SYMBOL(ecm_db_connection_classifier_assign);
+ 
+@@ -2223,14 +2283,22 @@
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed\n", ci);
+ 
+ 	aci_count = 0;
++	#ifdef ECM_DB_CTA_TRACK_ENABLE
+ 	spin_lock_bh(&ecm_db_lock);
++#else
++	spin_lock_bh(&ci->lock);
++#endif
+ 	aci = ci->assignments;
+ 	while (aci) {
+ 		aci->ref(aci);
+ 		assignments[aci_count++] = aci;
+ 		aci = aci->ca_next;
+ 	}
++	#ifdef ECM_DB_CTA_TRACK_ENABLE
+ 	spin_unlock_bh(&ecm_db_lock);
++#else
++	spin_unlock_bh(&ci->lock);
++#endif
+ 	DEBUG_ASSERT(aci_count >= 1, "%px: Must have at least default classifier!\n", ci);
+ 	return aci_count;
+ }
+@@ -2260,12 +2328,20 @@
+ {
+ 	struct ecm_classifier_instance *ca;
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed\n", ci);
++	#ifdef ECM_DB_CTA_TRACK_ENABLE
+ 	spin_lock_bh(&ecm_db_lock);
++#else
++	spin_lock_bh(&ci->lock);
++#endif
+ 	ca = ci->assignments_by_type[type];
+ 	if (ca) {
+ 		ca->ref(ca);
+ 	}
++	#ifdef ECM_DB_CTA_TRACK_ENABLE
+ 	spin_unlock_bh(&ecm_db_lock);
++#else
++	spin_unlock_bh(&ci->lock);
++#endif
+ 	return ca;
+ }
+ EXPORT_SYMBOL(ecm_db_connection_assigned_classifier_find_and_ref);
+@@ -2298,14 +2374,26 @@
+ 	/*
+ 	 * NOTE: It is possible that in SMP this classifier has already been unassigned.
+ 	 */
++	#ifdef ECM_DB_CTA_TRACK_ENABLE
+ 	spin_lock_bh(&ecm_db_lock);
++#else
++	spin_lock_bh(&ci->lock);
++#endif
+ 	if (ci->assignments_by_type[ca_type] == NULL) {
+-		spin_unlock_bh(&ecm_db_lock);
++		#ifdef ECM_DB_CTA_TRACK_ENABLE
++	spin_unlock_bh(&ecm_db_lock);
++#else
++	spin_unlock_bh(&ci->lock);
++#endif
+ 		DEBUG_TRACE("%px: Classifier type: %d already unassigned\n", ci, ca_type);
+ 		return;
+ 	}
+ 	_ecm_db_connection_classifier_unassign(ci, cci, ca_type);
++	#ifdef ECM_DB_CTA_TRACK_ENABLE
+ 	spin_unlock_bh(&ecm_db_lock);
++#else
++	spin_unlock_bh(&ci->lock);
++#endif
+ }
+ EXPORT_SYMBOL(ecm_db_connection_classifier_unassign);
+ 
+@@ -2506,13 +2594,13 @@
+ 	int32_t i;
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed\n", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ci->lock);
+ 	n = ci->interface_first[dir];
+ 	for (i = n; i < ECM_DB_IFACE_HEIRARCHY_MAX; ++i) {
+ 		interfaces[i] = ci->interfaces[dir][i];
+ 		_ecm_db_iface_ref(interfaces[i]);
+ 	}
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ci->lock);
+ 	return n;
+ }
+ EXPORT_SYMBOL(ecm_db_connection_interfaces_get_and_ref);
+@@ -2548,11 +2636,11 @@
+ 	struct net_device *dev = NULL;
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed\n", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ci->lock);
+ 	n = ci->interface_first[dir];
+ 	ii = ci->interfaces[dir][n];
+ 	_ecm_db_iface_ref(ii);
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ci->lock);
+ 
+ 	dev = dev_get_by_index(&init_net, ecm_db_iface_interface_identifier_get(ii));
+ 	ecm_db_iface_deref(ii);
+@@ -2579,7 +2667,8 @@
+ 	/*
+ 	 * Iterate the from interface list, removing the old and adding in the new
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ci->lock);
++	spin_lock_bh(&ecm_db_stats_lock);
+ 	for (i = 0; i < ECM_DB_IFACE_HEIRARCHY_MAX; ++i) {
+ 		/*
+ 		 * Put any previous interface into the old list
+@@ -2599,7 +2688,8 @@
+ 	old_first = ci->interface_first[dir];
+ 	ci->interface_first[dir] = new_first;
+ 	ci->interface_set[dir] = true;
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ecm_db_stats_lock);
++	spin_unlock_bh(&ci->lock);
+ 
+ 	/*
+ 	 * Release old
+@@ -3209,9 +3299,9 @@
+ {
+ 	int32_t first;
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed\n", ci);
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ci->lock);
+ 	first = ci->interface_first[dir];
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ci->lock);
+ 	return ECM_DB_IFACE_HEIRARCHY_MAX - first;
+ }
+ EXPORT_SYMBOL(ecm_db_connection_interfaces_get_count);
+@@ -3225,9 +3315,9 @@
+ 	bool set;
+ 
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed\n", ci);
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ci->lock);
+ 	set = ci->interface_set[dir];
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ci->lock);
+ 	return set;
+ }
+ EXPORT_SYMBOL(ecm_db_connection_interfaces_set_check);
+@@ -3244,7 +3334,8 @@
+ 
+ 	DEBUG_CHECK_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC, "%px: magic failed\n", ci);
+ 
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ci->lock);
++	spin_lock_bh(&ecm_db_stats_lock);
+ 	for (i = ci->interface_first[dir]; i < ECM_DB_IFACE_HEIRARCHY_MAX; ++i) {
+ 		discard[i] = ci->interfaces[dir][i];
+ 	}
+@@ -3252,7 +3343,8 @@
+ 	discard_first = ci->interface_first[dir];
+ 	ci->interface_set[dir] = false;
+ 	ci->interface_first[dir] = ECM_DB_IFACE_HEIRARCHY_MAX;
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ecm_db_stats_lock);
++	spin_unlock_bh(&ci->lock);
+ 
+ 	/*
+ 	 * Release previous
+@@ -3294,9 +3386,7 @@
+ 	}
+ 	DEBUG_ASSERT((protocol >= 0) && (protocol <= 255), "%px: invalid protocol number %d\n", ci, protocol);
+ 
+-	spin_lock_bh(&ecm_db_lock);
+ 	DEBUG_ASSERT(!(ci->flags & ECM_DB_CONNECTION_FLAGS_INSERTED), "%px: inserted\n", ci);
+-	spin_unlock_bh(&ecm_db_lock);
+ 
+ 	/*
+ 	 * Record owner arg and callbacks
+@@ -3339,10 +3429,12 @@
+ 	/*
+ 	 * Identify which hash chain this connection will go into
+ 	 */
+-	hash_index = ecm_db_connection_generate_hash_index(mapping[ECM_DB_OBJ_DIR_FROM]->host->address,
+-							   mapping[ECM_DB_OBJ_DIR_FROM]->port,
+-							   mapping[ECM_DB_OBJ_DIR_TO]->host->address,
+-							   mapping[ECM_DB_OBJ_DIR_TO]->port, protocol);
++	ecm_db_connection_key_init(&ci->key,
++				   mapping[ECM_DB_OBJ_DIR_FROM]->host->address,
++				   mapping[ECM_DB_OBJ_DIR_FROM]->port,
++				   mapping[ECM_DB_OBJ_DIR_TO]->host->address,
++				   mapping[ECM_DB_OBJ_DIR_TO]->port, protocol);
++	hash_index = (ecm_db_connection_hash_t)(ci->key.hash_val & (ECM_DB_CONNECTION_HASH_SLOTS - 1));
+ 	ci->hash_index = hash_index;
+ 
+ 	/*
+@@ -3359,13 +3451,15 @@
+ 	/*
+ 	 * Increment protocol counter stats
+ 	 */
+-	ecm_db_connection_count_by_protocol[protocol]++;
+-	DEBUG_ASSERT(ecm_db_connection_count_by_protocol[protocol] > 0, "%px: Invalid protocol count %d\n", ci, ecm_db_connection_count_by_protocol[protocol]);
+-
++	{
++		int _cnt = atomic_inc_return(&ecm_db_connection_count_by_protocol[protocol]);
++		DEBUG_ASSERT(_cnt > 0, "%px: Invalid protocol count\n", ci);
++		(void)_cnt;
++	}
+ 	/*
+ 	 * Set time
+ 	 */
+-	ci->time_added = ecm_db_time;
++	ci->time_added = READ_ONCE(ecm_db_time);
+ 
+ 	/*
+ 	 * Add connection into the global list
+@@ -3383,26 +3477,16 @@
+ 	ci->flags |= ECM_DB_CONNECTION_FLAGS_INSERTED;
+ 
+ 	/*
+-	 * Insert connection into the connections hash table
++	 * Insert connection into the connections hash table (RCU publish)
+ 	 */
+-	ci->hash_prev = NULL;
+-	ci->hash_next = ecm_db_connection_table[hash_index];
+-	if (ecm_db_connection_table[hash_index]) {
+-		ecm_db_connection_table[hash_index]->hash_prev = ci;
+-	}
+-	ecm_db_connection_table[hash_index] = ci;
++	hlist_add_head_rcu(&ci->hash_node, &ecm_db_connection_table[hash_index]);
+ 	ecm_db_connection_table_lengths[hash_index]++;
+ 	DEBUG_ASSERT(ecm_db_connection_table_lengths[hash_index] > 0, "%px: invalid table len %d\n", ci, ecm_db_connection_table_lengths[hash_index]);
+ 
+ 	/*
+-	 * Insert connection into the connections serial hash table
++	 * Insert connection into the connections serial hash table (RCU publish)
+ 	 */
+-	ci->serial_hash_prev = NULL;
+-	ci->serial_hash_next = ecm_db_connection_serial_table[serial_hash_index];
+-	if (ecm_db_connection_serial_table[serial_hash_index]) {
+-		ecm_db_connection_serial_table[serial_hash_index]->serial_hash_prev = ci;
+-	}
+-	ecm_db_connection_serial_table[serial_hash_index] = ci;
++	hlist_add_head_rcu(&ci->serial_hash_node, &ecm_db_connection_serial_table[serial_hash_index]);
+ 	ecm_db_connection_serial_table_lengths[serial_hash_index]++;
+ 	DEBUG_ASSERT(ecm_db_connection_serial_table_lengths[serial_hash_index] > 0, "%px: invalid table len %d\n", ci, ecm_db_connection_serial_table_lengths[serial_hash_index]);
+ 
+@@ -4086,7 +4170,7 @@
+ 	/*
+ 	 * Allocate the connection
+ 	 */
+-	ci = (struct ecm_db_connection_instance *)kzalloc(sizeof(struct ecm_db_connection_instance), GFP_ATOMIC | __GFP_NOWARN);
++	ci = kmem_cache_zalloc(ecm_db_connection_cache, GFP_ATOMIC | __GFP_NOWARN);
+ 	if (!ci) {
+ 		DEBUG_WARN("Connection alloc failed\n");
+ 		return NULL;
+@@ -4100,7 +4184,8 @@
+ 	/*
+ 	 * Refs is 1 for the creator of the connection
+ 	 */
+-	ci->refs = 1;
++	atomic_set(&ci->refs, 1);
++	spin_lock_init(&ci->lock);
+ 	DEBUG_SET_MAGIC(ci, ECM_DB_CONNECTION_INSTANCE_MAGIC);
+ 
+ 	/*
+@@ -4120,23 +4205,21 @@
+ 	/*
+ 	 * If the master thread is terminating then we cannot create new instances
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	if (ecm_db_terminate_pending) {
+-		spin_unlock_bh(&ecm_db_lock);
++	if (unlikely(READ_ONCE(ecm_db_terminate_pending))) {
+ 		DEBUG_WARN("Thread terminating\n");
+-		kfree(ci);
++		kmem_cache_free(ecm_db_connection_cache, ci);
+ 		return NULL;
+ 	}
+ 
+ 	/*
+-	 * Assign runtime unique serial
++	 * Assign runtime unique serial and increment count locklessly
+ 	 */
+-	ci->serial = ecm_db_connection_serial++;
+-
+-	ecm_db_connection_count++;
+-	DEBUG_ASSERT(ecm_db_connection_count > 0, "%px: connection count wrap\n", ci);
+-	spin_unlock_bh(&ecm_db_lock);
+-
++	ci->serial = (uint32_t)(atomic_inc_return(&ecm_db_connection_serial) - 1);
++	{
++		int _cnt = atomic_inc_return(&ecm_db_connection_count);
++		DEBUG_ASSERT(_cnt > 0, "%px: connection count wrap\n", ci);
++		(void)_cnt;
++	}
+ 	DEBUG_TRACE("Connection created %px\n", ci);
+ 	return ci;
+ }
+@@ -4533,12 +4616,10 @@
+ 	/*
+ 	 * Get snapshot of the protocol counts
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	tcp_count = ecm_db_connection_count_by_protocol[IPPROTO_TCP];
+-	udp_count = ecm_db_connection_count_by_protocol[IPPROTO_UDP];
+-	total_count = ecm_db_connection_count;
++	tcp_count = atomic_read(&ecm_db_connection_count_by_protocol[IPPROTO_TCP]);
++	udp_count = atomic_read(&ecm_db_connection_count_by_protocol[IPPROTO_UDP]);
++	total_count = atomic_read(&ecm_db_connection_count);
+ 	other_count = total_count - (tcp_count + udp_count);
+-	spin_unlock_bh(&ecm_db_lock);
+ 
+ 	ret = snprintf(buf, (ssize_t)PAGE_SIZE, "tcp %d udp %d other %d total %d\n", tcp_count, udp_count, other_count, total_count);
+ 	if (ret < 0) {
+@@ -4559,12 +4640,72 @@
+ };
+ 
+ /*
++ * ecm_db_get_hash_stats()
++ *	Lockless diagnostic summary of connection and serial hash bucket distribution.
++ */
++static ssize_t ecm_db_get_hash_stats(struct file *f, char *user_buf, size_t sz, loff_t *ppos)
++{
++	int i;
++	uint32_t c_active = 0, c_total = 0, c_max = 0, c_coll = 0;
++	uint32_t s_active = 0, s_total = 0, s_max = 0, s_coll = 0;
++	uint32_t c_avg_x100 = 0, s_avg_x100 = 0;
++	char buf[256];
++	int ret;
++
++	for (i = 0; i < ECM_DB_CONNECTION_HASH_SLOTS; i++) {
++		int len = READ_ONCE(ecm_db_connection_table_lengths[i]);
++		if (len > 0) {
++			c_active++;
++			c_total += (uint32_t)len;
++			if ((uint32_t)len > c_max) {
++				c_max = (uint32_t)len;
++			}
++			if (len > 1) {
++				c_coll += (uint32_t)(len - 1);
++			}
++		}
++	}
++
++	for (i = 0; i < ECM_DB_CONNECTION_SERIAL_HASH_SLOTS; i++) {
++		int len = READ_ONCE(ecm_db_connection_serial_table_lengths[i]);
++		if (len > 0) {
++			s_active++;
++			s_total += (uint32_t)len;
++			if ((uint32_t)len > s_max) {
++				s_max = (uint32_t)len;
++			}
++			if (len > 1) {
++				s_coll += (uint32_t)(len - 1);
++			}
++		}
++	}
++
++	if (c_active) {
++		c_avg_x100 = (c_total * 100U) / c_active;
++	}
++	if (s_active) {
++		s_avg_x100 = (s_total * 100U) / s_active;
++	}
++
++	ret = scnprintf(buf, sizeof(buf),
++			"conn slots=%u active=%u total=%u max_chain=%u collisions=%u avg_chain=%u.%02u\n"
++			"serial slots=%u active=%u total=%u max_chain=%u collisions=%u avg_chain=%u.%02u\n",
++			ECM_DB_CONNECTION_HASH_SLOTS, c_active, c_total, c_max, c_coll, c_avg_x100 / 100U, c_avg_x100 % 100U,
++			ECM_DB_CONNECTION_SERIAL_HASH_SLOTS, s_active, s_total, s_max, s_coll, s_avg_x100 / 100U, s_avg_x100 % 100U);
++	return simple_read_from_buffer(user_buf, sz, ppos, buf, ret);
++}
++
++static const struct file_operations ecm_db_hash_stats_fops = {
++	.read = ecm_db_get_hash_stats,
++};
++
++/*
+  * ecm_db_connection_init()
+  */
+ bool ecm_db_connection_init(struct dentry *dentry)
+ {
+ 	if (!ecm_debugfs_create_u32("connection_count", S_IRUGO, dentry,
+-					(u32 *)&ecm_db_connection_count)) {
++					(u32 *)&ecm_db_connection_count.counter)) {
+ 		DEBUG_ERROR("Failed to create ecm db connection count file in debugfs\n");
+ 		return false;
+ 	}
+@@ -4575,22 +4716,42 @@
+ 		return false;
+ 	}
+ 
+-	ecm_db_connection_table = vzalloc(sizeof(struct ecm_db_connection_instance *) * ECM_DB_CONNECTION_HASH_SLOTS);
++	if (!debugfs_create_file("hash_stats", S_IRUGO, dentry,
++					NULL, &ecm_db_hash_stats_fops)) {
++		DEBUG_ERROR("Failed to create ecm db hash_stats file in debugfs\n");
++		return false;
++	}
++
++	ecm_db_connection_cache = kmem_cache_create("ecm_db_conn",
++						    sizeof(struct ecm_db_connection_instance),
++						    0, SLAB_HWCACHE_ALIGN, NULL);
++	if (!ecm_db_connection_cache) {
++		DEBUG_ERROR("Failed to create ecm_db_conn slab cache\n");
++		return false;
++	}
++
++	ecm_db_connection_table = vzalloc(sizeof(struct hlist_head) * ECM_DB_CONNECTION_HASH_SLOTS);
+ 	if (!ecm_db_connection_table) {
+ 		DEBUG_ERROR("Failed to allocate virtual memory for ecm_db_connection_table\n");
++		kmem_cache_destroy(ecm_db_connection_cache);
++		ecm_db_connection_cache = NULL;
+ 		return false;
+ 	}
+ 
+ 	ecm_db_connection_table_lengths = vzalloc(sizeof(int) * ECM_DB_CONNECTION_HASH_SLOTS);
+ 	if (!ecm_db_connection_table_lengths) {
+ 		DEBUG_ERROR("Failed to allocate virtual memory for ecm_db_connection_table_lengths\n");
++		kmem_cache_destroy(ecm_db_connection_cache);
++		ecm_db_connection_cache = NULL;
+ 		vfree(ecm_db_connection_table);
+ 		return false;
+ 	}
+ 
+-	ecm_db_connection_serial_table = vzalloc(sizeof(struct ecm_db_connection_instance *) * ECM_DB_CONNECTION_SERIAL_HASH_SLOTS);
++	ecm_db_connection_serial_table = vzalloc(sizeof(struct hlist_head) * ECM_DB_CONNECTION_SERIAL_HASH_SLOTS);
+ 	if (!ecm_db_connection_serial_table) {
+ 		DEBUG_ERROR("Failed to allocate virtual memory for ecm_db_connection_serial_table\n");
++		kmem_cache_destroy(ecm_db_connection_cache);
++		ecm_db_connection_cache = NULL;
+ 		vfree(ecm_db_connection_table_lengths);
+ 		vfree(ecm_db_connection_table);
+ 		return false;
+@@ -4599,12 +4760,22 @@
+ 	ecm_db_connection_serial_table_lengths = vzalloc(sizeof(int) * ECM_DB_CONNECTION_SERIAL_HASH_SLOTS);
+ 	if (!ecm_db_connection_serial_table_lengths) {
+ 		DEBUG_ERROR("Failed to allocate virtual memory for ecm_db_connection_serial_table_lengths\n");
++		kmem_cache_destroy(ecm_db_connection_cache);
++		ecm_db_connection_cache = NULL;
+ 		vfree(ecm_db_connection_serial_table);
+ 		vfree(ecm_db_connection_table_lengths);
+ 		vfree(ecm_db_connection_table);
+ 		return false;
+ 	}
+ 
++	{
++		int b;
++		for (b = 0; b < ECM_DB_INSERT_LOCK_BUCKETS; b++) {
++			spin_lock_init(&ecm_db_conn_insert_locks[b]);
++			spin_lock_init(&ecm_db_mapping_insert_locks[b]);
++		}
++	}
++
+ 	/*
+ 	 * Reset connection by protocol counters
+ 	 */
+@@ -4628,4 +4799,8 @@
+ 	vfree(ecm_db_connection_serial_table);
+ 	vfree(ecm_db_connection_table_lengths);
+ 	vfree(ecm_db_connection_table);
++	if (ecm_db_connection_cache) {
++		kmem_cache_destroy(ecm_db_connection_cache);
++		ecm_db_connection_cache = NULL;
++	}
+ }
+--- a/ecm_db/ecm_db_connection.h
++++ b/ecm_db/ecm_db_connection.h
+@@ -138,19 +138,42 @@
+ };
+ 
+ /*
++ * Canonicalized 5-tuple covering key packed into the first cache line of
++ * ecm_db_connection_instance for single-cacheline lookup without chasing
++ * mapping->host pointers or branching on reverse direction.
++ */
++struct ecm_db_conn_tuple_key {
++	uint32_t hash_val;		/* Full 32-bit canonical symmetric hash */
++	int32_t protocol;		/* IP protocol */
++	int32_t port_lo;		/* Canonical lower endpoint port */
++	int32_t port_hi;		/* Canonical higher endpoint port */
++	ip_addr_t addr_lo;		/* Canonical lower endpoint IP address */
++	ip_addr_t addr_hi;		/* Canonical higher endpoint IP address */
++};
++
++/*
+  * struct ecm_db_connection_instance
+  */
+ struct ecm_db_connection_instance {
+-	struct ecm_db_connection_instance *next;		/* Next instance in global list */
+-	struct ecm_db_connection_instance *prev;		/* Previous instance in global list */
+-
+-	struct ecm_db_connection_instance *hash_next;		/* Next connection in chain */
+-	struct ecm_db_connection_instance *hash_prev;		/* Previous connection in chain */
+-	ecm_db_connection_hash_t hash_index;			/* The hash table slot whose chain of connections this is inserted into */
+-
+-	struct ecm_db_connection_instance *serial_hash_next;	/* Next connection in serial hash chain */
+-	struct ecm_db_connection_instance *serial_hash_prev;	/* Previous connection in serial hash chain */
++	/* Cache line 0 (64 bytes): read-mostly RCU 5-tuple lookup fields */
++	struct hlist_node hash_node;				/* 16B RCU hash chain linkage */
++	struct ecm_db_conn_tuple_key key;			/* 48B canonical covering key */
++
++	/* Cache line 1: hot atomic refs, per-conn lock, flags, serial RCU lookup and global list/rcu union */
++	atomic_t refs;						/* Atomic reference count */
++	spinlock_t lock;					/* Per-connection lock (classifiers, interfaces, regen, flags) */
++	uint32_t flags;
++	struct hlist_node serial_hash_node;			/* 16B RCU serial hash chain linkage */
++	uint32_t serial;					/* RO: Serial number for the connection - unique for run lifetime */
+ 	ecm_db_connection_hash_t serial_hash_index;		/* The hash table slot whose chain of connections this is inserted into */
++	ecm_db_connection_hash_t hash_index;			/* The hash table slot whose chain of connections this is inserted into */
++	union {
++		struct {
++			struct ecm_db_connection_instance *next;	/* Next instance in global list */
++			struct ecm_db_connection_instance *prev;	/* Previous instance in global list */
++		};
++		struct rcu_head rcu;				/* Deferred RCU free after global list unlink */
++	};
+ 
+ 	uint32_t time_added;					/* RO: DB time stamp when the connection was added into the database */
+ 
+@@ -306,9 +329,6 @@
+ 	ecm_db_connection_final_callback_t final;		/* Callback to owner when object is destroyed */
+ 	void *arg;						/* Argument returned to owner in callbacks */
+ 
+-	uint32_t serial;					/* RO: Serial number for the connection - unique for run lifetime */
+-	uint32_t flags;
+-	int refs;						/* Integer to trap we never go negative */
+ #if (DEBUG_LEVEL > 0)
+ 	uint16_t magic;
+ #endif
+@@ -321,6 +341,11 @@
+ #define ECM_DB_CONNECTION_FLAGS_PPPOE_BRIDGE 0x2		/* Connection is PPPoE bridge entry */
+ #define ECM_DB_CONNECTION_FLAGS_DEFUNCT_CT_DESTROYED 0x4	/* Connection is defuncted because of conntarck Destroyed */
+ 
++void ecm_db_connection_insert_lock(ip_addr_t host1_addr, int host1_port, ip_addr_t host2_addr, int host2_port, int protocol, uint32_t *bucket_out);
++void ecm_db_connection_insert_unlock(uint32_t bucket);
++void ecm_db_mapping_insert_lock(ip_addr_t addr, int port, uint32_t *bucket_out);
++void ecm_db_mapping_insert_unlock(uint32_t bucket);
++
+ int _ecm_db_connection_count_get(void);
+ 
+ int ecm_db_connection_count_get(void);
+--- a/ecm_db/ecm_db_host.c
++++ b/ecm_db/ecm_db_host.c
+@@ -24,6 +24,8 @@
+ #include <linux/debugfs.h>
+ #include <linux/pkt_sched.h>
+ #include <linux/string.h>
++#include <linux/slab.h>
++#include <linux/rculist.h>
+ #include <linux/random.h>
+ #include <net/route.h>
+ #include <net/ip.h>
+@@ -75,10 +77,11 @@
+  * Host hash table
+  */
+ #define ECM_DB_HOST_HASH_SLOTS 32768
+-static struct ecm_db_host_instance **ecm_db_host_table;	/* Slots of the host hash table */
++static struct hlist_head *ecm_db_host_table;	/* Slots of the host hash table */
+ static int *ecm_db_host_table_lengths;			/* Tracks how long each chain is */
+ 
+-static int ecm_db_host_count = 0;	/* Number of hosts allocated */
++static atomic_t ecm_db_host_count = ATOMIC_INIT(0);	/* Number of hosts allocated */
++static struct kmem_cache *ecm_db_host_cache;
+ 
+ /*
+  * ecm_db_host_generate_hash_index()
+@@ -86,11 +89,13 @@
+  */
+ static inline ecm_db_host_hash_t ecm_db_host_generate_hash_index(ip_addr_t address)
+ {
+-	uint32_t tuple;
+ 	uint32_t hash_val;
+ 
+-	ECM_IP_ADDR_HASH(tuple, address);
+-	hash_val = (uint32_t)jhash_1word(tuple, ecm_db_jhash_rnd);
++	if (likely(ECM_IP_ADDR_IS_V4(address))) {
++		hash_val = jhash_1word(address[0], ecm_db_jhash_rnd);
++	} else {
++		hash_val = jhash2(address, 4, ecm_db_jhash_rnd);
++	}
+ 	return (ecm_db_host_hash_t)(hash_val & (ECM_DB_HOST_HASH_SLOTS - 1));
+ }
+ 
+@@ -100,7 +105,7 @@
+  */
+ int _ecm_db_host_count_get(void)
+ {
+-	return ecm_db_host_count;
++	return atomic_read(&ecm_db_host_count);
+ }
+ 
+ /*
+@@ -108,10 +113,11 @@
+  */
+ void _ecm_db_host_ref(struct ecm_db_host_instance *hi)
+ {
++	int refs;
+ 	DEBUG_CHECK_MAGIC(hi, ECM_DB_HOST_INSTANCE_MAGIC, "%px: magic failed\n", hi);
+-	hi->refs++;
+-	DEBUG_TRACE("%px: host ref %d\n", hi, hi->refs);
+-	DEBUG_ASSERT(hi->refs > 0, "%px: ref wrap\n", hi);
++	refs = atomic_inc_return(&hi->refs);
++	DEBUG_TRACE("%px: host ref %d\n", hi, refs);
++	DEBUG_ASSERT(refs > 0, "%px: ref wrap\n", hi);
+ }
+ 
+ /*
+@@ -119,9 +125,7 @@
+  */
+ void ecm_db_host_ref(struct ecm_db_host_instance *hi)
+ {
+-	spin_lock_bh(&ecm_db_lock);
+ 	_ecm_db_host_ref(hi);
+-	spin_unlock_bh(&ecm_db_lock);
+ }
+ EXPORT_SYMBOL(ecm_db_host_ref);
+ 
+@@ -227,17 +231,33 @@
+  * ecm_db_host_deref()
+  *	Release a ref to a host instance, possibly causing removal from the database and destruction of the instance
+  */
++static void ecm_db_host_rcu_free(struct rcu_head *rcu)
++{
++	struct ecm_db_host_instance *hi = container_of(rcu, struct ecm_db_host_instance, rcu);
++
++	DEBUG_CLEAR_MAGIC(hi);
++	kmem_cache_free(ecm_db_host_cache, hi);
++}
++
+ int ecm_db_host_deref(struct ecm_db_host_instance *hi)
+ {
++	int refs;
++	bool was_inserted;
++
+ 	DEBUG_CHECK_MAGIC(hi, ECM_DB_HOST_INSTANCE_MAGIC, "%px: magic failed\n", hi);
+ 
++	refs = ecm_db_atomic_dec_unless_one(&hi->refs);
++	if (likely(refs > 0)) {
++		DEBUG_TRACE("%px: host deref %d\n", hi, refs);
++		return refs;
++	}
++
+ 	spin_lock_bh(&ecm_db_lock);
+-	hi->refs--;
+-	DEBUG_TRACE("%px: host deref %d\n", hi, hi->refs);
+-	DEBUG_ASSERT(hi->refs >= 0, "%px: ref wrap\n", hi);
++	refs = atomic_dec_return(&hi->refs);
++	DEBUG_TRACE("%px: host deref %d\n", hi, refs);
++	DEBUG_ASSERT(refs >= 0, "%px: ref wrap\n", hi);
+ 
+-	if (hi->refs > 0) {
+-		int refs = hi->refs;
++	if (unlikely(refs > 0)) {
+ 		spin_unlock_bh(&ecm_db_lock);
+ 		return refs;
+ 	}
+@@ -249,7 +269,8 @@
+ 	/*
+ 	 * Remove from database if inserted
+ 	 */
+-	if (!hi->flags & ECM_DB_HOST_FLAGS_INSERTED) {
++	was_inserted = !!(hi->flags & ECM_DB_HOST_FLAGS_INSERTED);
++	if (!was_inserted) {
+ 		spin_unlock_bh(&ecm_db_lock);
+ 	} else {
+ 		struct ecm_db_listener_instance *li;
+@@ -270,19 +291,9 @@
+ 		hi->next = NULL;
+ 
+ 		/*
+-		 * Unlink it from the host hash table
++		 * Unlink it from the host hash table (RCU-safe)
+ 		 */
+-		if (!hi->hash_prev) {
+-			DEBUG_ASSERT(ecm_db_host_table[hi->hash_index] == hi, "%px: hash table bad\n", hi);
+-			ecm_db_host_table[hi->hash_index] = hi->hash_next;
+-		} else {
+-			hi->hash_prev->hash_next = hi->hash_next;
+-		}
+-		if (hi->hash_next) {
+-			hi->hash_next->hash_prev = hi->hash_prev;
+-		}
+-		hi->hash_next = NULL;
+-		hi->hash_prev = NULL;
++		hlist_del_rcu(&hi->hash_node);
+ 		ecm_db_host_table_lengths[hi->hash_index]--;
+ 		DEBUG_ASSERT(ecm_db_host_table_lengths[hi->hash_index] >= 0, "%px: invalid table len %d\n", hi, ecm_db_host_table_lengths[hi->hash_index]);
+ 
+@@ -316,19 +327,23 @@
+ 	}
+ 
+ 	/*
+-	 * We can now destroy the instance
++	 * Defer free via RCU if this instance was published in the hash table.
+ 	 */
+-	DEBUG_CLEAR_MAGIC(hi);
+-	kfree(hi);
++	if (likely(was_inserted)) {
++		call_rcu(&hi->rcu, ecm_db_host_rcu_free);
++	} else {
++		DEBUG_CLEAR_MAGIC(hi);
++		kmem_cache_free(ecm_db_host_cache, hi);
++	}
+ 
+ 	/*
+ 	 * Decrease global host count
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	ecm_db_host_count--;
+-	DEBUG_ASSERT(ecm_db_host_count >= 0, "%px: host count wrap\n", hi);
+-	spin_unlock_bh(&ecm_db_lock);
+-
++	{
++		int _cnt = atomic_dec_return(&ecm_db_host_count);
++		DEBUG_ASSERT(_cnt >= 0, "%px: count wrap\n", hi);
++		(void)_cnt;
++	}
+ 	return 0;
+ }
+ EXPORT_SYMBOL(ecm_db_host_deref);
+@@ -352,20 +367,19 @@
+ 	/*
+ 	 * Iterate the chain looking for a host with matching details
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	hi = ecm_db_host_table[hash_index];
+-	while (hi) {
++	rcu_read_lock();
++	hlist_for_each_entry_rcu(hi, &ecm_db_host_table[hash_index], hash_node) {
+ 		if (!ECM_IP_ADDR_MATCH(hi->address, address)) {
+-			hi = hi->hash_next;
+ 			continue;
+ 		}
+ 
+-		_ecm_db_host_ref(hi);
+-		spin_unlock_bh(&ecm_db_lock);
+-		DEBUG_TRACE("host found %px\n", hi);
+-		return hi;
++		if (likely(atomic_inc_not_zero(&hi->refs))) {
++			rcu_read_unlock();
++			DEBUG_TRACE("host found %px\n", hi);
++			return hi;
++		}
+ 	}
+-	spin_unlock_bh(&ecm_db_lock);
++	rcu_read_unlock();
+ 	DEBUG_TRACE("Host not found\n");
+ 	return NULL;
+ }
+@@ -539,13 +553,11 @@
+ 	ecm_db_host_hash_t hash_index;
+ 	struct ecm_db_listener_instance *li;
+ 
+-	spin_lock_bh(&ecm_db_lock);
+ 	DEBUG_CHECK_MAGIC(hi, ECM_DB_HOST_INSTANCE_MAGIC, "%px: magic failed\n", hi);
+ 	DEBUG_ASSERT(!(hi->flags & ECM_DB_HOST_FLAGS_INSERTED), "%px: inserted\n", hi);
+ #ifdef ECM_DB_XREF_ENABLE
+ 	DEBUG_ASSERT((hi->mappings == NULL) && (hi->mapping_count == 0), "%px: mappings not null\n", hi);
+ #endif
+-	spin_unlock_bh(&ecm_db_lock);
+ 
+ 	hi->arg = arg;
+ 	hi->final = final;
+@@ -573,19 +585,14 @@
+ 	/*
+ 	 * Add host into the hash table
+ 	 */
+-	hi->hash_prev = NULL;
+-	hi->hash_next = ecm_db_host_table[hash_index];
+-	if (ecm_db_host_table[hash_index]) {
+-		ecm_db_host_table[hash_index]->hash_prev = hi;
+-	}
+-	ecm_db_host_table[hash_index] = hi;
++	hlist_add_head_rcu(&hi->hash_node, &ecm_db_host_table[hash_index]);
+ 	ecm_db_host_table_lengths[hash_index]++;
+ 	DEBUG_ASSERT(ecm_db_host_table_lengths[hash_index] > 0, "%px: invalid table len %d\n", hi, ecm_db_host_table_lengths[hash_index]);
+ 
+ 	/*
+ 	 * Set time of add
+ 	 */
+-	hi->time_added = ecm_db_time;
++	hi->time_added = READ_ONCE(ecm_db_time);
+ 	spin_unlock_bh(&ecm_db_lock);
+ 
+ 	/*
+@@ -733,32 +740,25 @@
+ struct ecm_db_host_instance *ecm_db_host_alloc(void)
+ {
+ 	struct ecm_db_host_instance *hi;
+-	hi = (struct ecm_db_host_instance *)kzalloc(sizeof(struct ecm_db_host_instance), GFP_ATOMIC | __GFP_NOWARN);
++	hi = kmem_cache_zalloc(ecm_db_host_cache, GFP_ATOMIC | __GFP_NOWARN);
+ 	if (!hi) {
+ 		DEBUG_WARN("Alloc failed\n");
+ 		return NULL;
+ 	}
+ 
+-	hi->refs = 1;
++	atomic_set(&hi->refs, 1);
+ 	DEBUG_SET_MAGIC(hi, ECM_DB_HOST_INSTANCE_MAGIC);
+ 
+ 	/*
+ 	 * Alloc operation must be atomic to ensure thread and module can be held
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-
+-	/*
+-	 * If the event processing thread is terminating then we cannot create new instances
+-	 */
+-	if (ecm_db_terminate_pending) {
+-		spin_unlock_bh(&ecm_db_lock);
++	if (unlikely(READ_ONCE(ecm_db_terminate_pending))) {
+ 		DEBUG_WARN("Thread terminating\n");
+-		kfree(hi);
++		kmem_cache_free(ecm_db_host_cache, hi);
+ 		return NULL;
+ 	}
+ 
+-	ecm_db_host_count++;
+-	spin_unlock_bh(&ecm_db_lock);
++	atomic_inc(&ecm_db_host_count);
+ 
+ 	DEBUG_TRACE("Host created %px\n", hi);
+ 	return hi;
+@@ -771,20 +771,32 @@
+ bool ecm_db_host_init(struct dentry *dentry)
+ {
+ 	if (!ecm_debugfs_create_u32("host_count", S_IRUGO, dentry,
+-					(u32 *)&ecm_db_host_count)) {
++					(u32 *)&ecm_db_host_count.counter)) {
+ 		DEBUG_ERROR("Failed to create ecm db host count file in debugfs\n");
+ 		return false;;
+ 	}
+ 
+-	ecm_db_host_table = vzalloc(sizeof(struct ecm_db_host_instance *) * ECM_DB_HOST_HASH_SLOTS);
++	ecm_db_host_cache = kmem_cache_create("ecm_db_host",
++					      sizeof(struct ecm_db_host_instance),
++					      0, SLAB_HWCACHE_ALIGN, NULL);
++	if (!ecm_db_host_cache) {
++		DEBUG_ERROR("Failed to create ecm_db_host slab cache\n");
++		return false;
++	}
++
++	ecm_db_host_table = vzalloc(sizeof(struct hlist_head) * ECM_DB_HOST_HASH_SLOTS);
+ 	if (!ecm_db_host_table) {
+ 		DEBUG_ERROR("Failed to allocate virtual memory for ecm_db_host_table\n");
++		kmem_cache_destroy(ecm_db_host_cache);
++		ecm_db_host_cache = NULL;
+ 		return false;
+ 	}
+ 
+ 	ecm_db_host_table_lengths = vzalloc(sizeof(int) * ECM_DB_HOST_HASH_SLOTS);
+ 	if (!ecm_db_host_table_lengths) {
+ 		DEBUG_ERROR("Failed to allocate virtual memory for ecm_db_host_table_lengths\n");
++		kmem_cache_destroy(ecm_db_host_cache);
++		ecm_db_host_cache = NULL;
+ 		vfree(ecm_db_host_table);
+ 		return false;
+ 	}
+@@ -799,4 +811,8 @@
+ {
+ 	vfree(ecm_db_host_table_lengths);
+ 	vfree(ecm_db_host_table);
++	if (ecm_db_host_cache) {
++		kmem_cache_destroy(ecm_db_host_cache);
++		ecm_db_host_cache = NULL;
++	}
+ }
+--- a/ecm_db/ecm_db_host.h
++++ b/ecm_db/ecm_db_host.h
+@@ -30,10 +30,14 @@
+  * struct ecm_db_host_instance
+  */
+ struct ecm_db_host_instance {
+-	struct ecm_db_host_instance *next;		/* Next instance in global list */
+-	struct ecm_db_host_instance *prev;		/* Previous instance in global list */
+-	struct ecm_db_host_instance *hash_next;		/* Next host in the chain of hosts */
+-	struct ecm_db_host_instance *hash_prev;		/* previous host in the chain of hosts */
++	struct hlist_node hash_node;			/* RCU hash chain linkage */
++	union {
++		struct {
++			struct ecm_db_host_instance *next;	/* Next instance in global list */
++			struct ecm_db_host_instance *prev;	/* Previous instance in global list */
++		};
++		struct rcu_head rcu;			/* Deferred RCU free after unlink */
++	};
+ 	ip_addr_t address;				/* RO: IPv4/v6 Address of this host */
+ 	bool on_link;					/* RO: false when this host is reached via a gateway */
+ 	uint32_t time_added;				/* RO: DB time stamp when the host was added into the database */
+@@ -61,7 +65,7 @@
+ 	ecm_db_host_final_callback_t final;		/* Callback to owner when object is destroyed */
+ 	void *arg;					/* Argument returned to owner in callbacks */
+ 	uint32_t flags;
+-	int refs;					/* Integer to trap we never go negative */
++	atomic_t refs;					/* Atomic reference count */
+ 	ecm_db_host_hash_t hash_index;
+ #if (DEBUG_LEVEL > 0)
+ 	uint16_t magic;
+--- a/ecm_db/ecm_db_iface.c
++++ b/ecm_db/ecm_db_iface.c
+@@ -87,7 +87,7 @@
+                                                         /* Slots of the interface id hash table */
+ static int ecm_db_iface_id_table_lengths[ECM_DB_IFACE_ID_HASH_SLOTS];
+                                                         /* Tracks how long each chain is */
+-static int ecm_db_iface_count = 0;			/* Number of interfaces allocated */
++static atomic_t ecm_db_iface_count = ATOMIC_INIT(0);			/* Number of interfaces allocated */
+ 
+ /*
+  * Interface flags
+@@ -127,7 +127,7 @@
+  */
+ int _ecm_db_iface_count_get(void)
+ {
+-	return ecm_db_iface_count;
++	return atomic_read(&ecm_db_iface_count);
+ }
+ 
+ /*
+@@ -989,10 +989,11 @@
+  */
+ void _ecm_db_iface_ref(struct ecm_db_iface_instance *ii)
+ {
++	int refs;
+ 	DEBUG_CHECK_MAGIC(ii, ECM_DB_IFACE_INSTANCE_MAGIC, "%px: magic failed\n", ii);
+-	ii->refs++;
+-	DEBUG_TRACE("%px: iface ref %d\n", ii, ii->refs);
+-	DEBUG_ASSERT(ii->refs > 0, "%px: ref wrap\n", ii);
++	refs = atomic_inc_return(&ii->refs);
++	DEBUG_TRACE("%px: iface ref %d\n", ii, refs);
++	DEBUG_ASSERT(refs > 0, "%px: ref wrap\n", ii);
+ }
+ 
+ /*
+@@ -1000,9 +1001,7 @@
+  */
+ void ecm_db_iface_ref(struct ecm_db_iface_instance *ii)
+ {
+-	spin_lock_bh(&ecm_db_lock);
+ 	_ecm_db_iface_ref(ii);
+-	spin_unlock_bh(&ecm_db_lock);
+ }
+ EXPORT_SYMBOL(ecm_db_iface_ref);
+ 
+@@ -1012,18 +1011,25 @@
+  */
+ int ecm_db_iface_deref(struct ecm_db_iface_instance *ii)
+ {
++	int refs;
++
+ 	DEBUG_CHECK_MAGIC(ii, ECM_DB_IFACE_INSTANCE_MAGIC, "%px: magic failed\n", ii);
+ 
+ 	/*
+-	 * Decrement reference count
++	 * Lockless fast-path decrement when refs > 1
+ 	 */
++	refs = ecm_db_atomic_dec_unless_one(&ii->refs);
++	if (likely(refs > 0)) {
++		DEBUG_TRACE("%px: iface deref %d\n", ii, refs);
++		return refs;
++	}
++
+ 	spin_lock_bh(&ecm_db_lock);
+-	ii->refs--;
+-	DEBUG_TRACE("%px: iface deref %d\n", ii, ii->refs);
+-	DEBUG_ASSERT(ii->refs >= 0, "%px: ref wrap\n", ii);
++	refs = atomic_dec_return(&ii->refs);
++	DEBUG_TRACE("%px: iface deref %d\n", ii, refs);
++	DEBUG_ASSERT(refs >= 0, "%px: ref wrap\n", ii);
+ 
+-	if (ii->refs > 0) {
+-		int refs = ii->refs;
++	if (unlikely(refs > 0)) {
+ 		spin_unlock_bh(&ecm_db_lock);
+ 		return refs;
+ 	}
+@@ -1126,11 +1132,11 @@
+ 	/*
+ 	 * Decrease global interface count
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	ecm_db_iface_count--;
+-	DEBUG_ASSERT(ecm_db_iface_count >= 0, "%px: iface count wrap\n", ii);
+-	spin_unlock_bh(&ecm_db_lock);
+-
++	{
++		int _cnt = atomic_dec_return(&ecm_db_iface_count);
++		DEBUG_ASSERT(_cnt >= 0, "%px: iface count wrap\n", ii);
++		(void)_cnt;
++	}
+ 	return 0;
+ }
+ EXPORT_SYMBOL(ecm_db_iface_deref);
+@@ -2655,7 +2661,7 @@
+ 	/*
+ 	 * Set time of addition
+ 	 */
+-	ii->time_added = ecm_db_time;
++	ii->time_added = READ_ONCE(ecm_db_time);
+ 	spin_unlock_bh(&ecm_db_lock);
+ 
+ 	/*
+@@ -3678,26 +3684,19 @@
+ 		return NULL;
+ 	}
+ 
+-	ii->refs = 1;
++	atomic_set(&ii->refs, 1);
+ 	DEBUG_SET_MAGIC(ii, ECM_DB_IFACE_INSTANCE_MAGIC);
+ 
+ 	/*
+ 	 * Alloc operation must be atomic to ensure thread and module can be held
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-
+-	/*
+-	 * If the event processing thread is terminating then we cannot create new instances
+-	 */
+-	if (ecm_db_terminate_pending) {
+-		spin_unlock_bh(&ecm_db_lock);
++	if (unlikely(READ_ONCE(ecm_db_terminate_pending))) {
+ 		DEBUG_WARN("Thread terminating\n");
+ 		kfree(ii);
+ 		return NULL;
+ 	}
+ 
+-	ecm_db_iface_count++;
+-	spin_unlock_bh(&ecm_db_lock);
++	atomic_inc(&ecm_db_iface_count);
+ 
+ 	DEBUG_TRACE("iface created %px\n", ii);
+ 	return ii;
+@@ -3710,7 +3709,7 @@
+ bool ecm_db_iface_init(struct dentry *dentry)
+ {
+ 	if (!ecm_debugfs_create_u32("iface_count", S_IRUGO, dentry,
+-					(u32 *)&ecm_db_iface_count)) {
++					(u32 *)&ecm_db_iface_count.counter)) {
+ 		DEBUG_ERROR("Failed to create ecm db iface count file in debugfs\n");
+ 		return false;
+ 	}
+--- a/ecm_db/ecm_db_iface.h
++++ b/ecm_db/ecm_db_iface.h
+@@ -153,7 +153,7 @@
+ 	ecm_db_iface_final_callback_t final;		/* Callback to owner when object is destroyed */
+ 	void *arg;					/* Argument returned to owner in callbacks */
+ 	uint32_t flags;
+-	int refs;					/* Integer to trap we never go negative */
++	atomic_t refs;					/* Atomic reference count */
+ 	ecm_db_iface_hash_t hash_index;
+ #if (DEBUG_LEVEL > 0)
+ 	uint16_t magic;
+--- a/ecm_db/ecm_db_mapping.c
++++ b/ecm_db/ecm_db_mapping.c
+@@ -24,6 +24,8 @@
+ #include <linux/debugfs.h>
+ #include <linux/pkt_sched.h>
+ #include <linux/string.h>
++#include <linux/slab.h>
++#include <linux/rculist.h>
+ #include <linux/random.h>
+ #include <net/route.h>
+ #include <net/ip.h>
+@@ -75,11 +77,12 @@
+  * Mapping hash table
+  */
+ #define ECM_DB_MAPPING_HASH_SLOTS 32768
+-static struct ecm_db_mapping_instance **ecm_db_mapping_table;
++static struct hlist_head *ecm_db_mapping_table;
+ 							/* Slots of the mapping hash table */
+ static int *ecm_db_mapping_table_lengths;
+ 							/* Tracks how long each chain is */
+-static int ecm_db_mapping_count = 0;			/* Number of mappings allocated */
++static atomic_t ecm_db_mapping_count = ATOMIC_INIT(0);			/* Number of mappings allocated */
++static struct kmem_cache *ecm_db_mapping_cache;
+ 
+ /*
+  * Mapping flags
+@@ -87,16 +90,23 @@
+ #define ECM_DB_MAPPING_FLAGS_INSERTED 1	/* Mapping is inserted into connection database tables */
+ 
+ /*
+- * ecm_db_mapping_generate_hash_index()
+- * 	Calculate the hash index.
++ * ecm_db_mapping_generate_hash_val()
++ *	Calculate full 32-bit hash value for (address, port).
+  */
+-static inline ecm_db_mapping_hash_t ecm_db_mapping_generate_hash_index(ip_addr_t address, uint32_t port)
++static inline uint32_t ecm_db_mapping_generate_hash_val(ip_addr_t address, uint32_t port)
+ {
+-	uint32_t tuple;
+-	uint32_t hash_val;
++	if (likely(ECM_IP_ADDR_IS_V4(address))) {
++		return jhash_2words(address[0], port, ecm_db_jhash_rnd);
++	} else {
++		u32 words[5] = {
++			address[0], address[1], address[2], address[3], port
++		};
++		return jhash2(words, 5, ecm_db_jhash_rnd);
++	}
++}
+ 
+-	ECM_IP_ADDR_HASH(tuple, address);
+-	hash_val = (uint32_t)jhash_2words(tuple, port, ecm_db_jhash_rnd);
++static inline ecm_db_mapping_hash_t ecm_db_mapping_hash_index_from_val(uint32_t hash_val)
++{
+ 	return (ecm_db_mapping_hash_t)(hash_val & (ECM_DB_MAPPING_HASH_SLOTS - 1));
+ }
+ 
+@@ -106,7 +116,7 @@
+  */
+ int _ecm_db_mapping_count_get(void)
+ {
+-	return ecm_db_mapping_count;
++	return atomic_read(&ecm_db_mapping_count);
+ }
+ 
+ /*
+@@ -114,10 +124,11 @@
+  */
+ void _ecm_db_mapping_ref(struct ecm_db_mapping_instance *mi)
+ {
++	int refs;
+ 	DEBUG_CHECK_MAGIC(mi, ECM_DB_MAPPING_INSTANCE_MAGIC, "%px: magic failed\n", mi);
+-	mi->refs++;
+-	DEBUG_TRACE("%px: mapping ref %d\n", mi, mi->refs);
+-	DEBUG_ASSERT(mi->refs > 0, "%px: ref wrap\n", mi);
++	refs = atomic_inc_return(&mi->refs);
++	DEBUG_TRACE("%px: mapping ref %d\n", mi, refs);
++	DEBUG_ASSERT(refs > 0, "%px: ref wrap\n", mi);
+ }
+ 
+ /*
+@@ -125,9 +136,7 @@
+  */
+ void ecm_db_mapping_ref(struct ecm_db_mapping_instance *mi)
+ {
+-	spin_lock_bh(&ecm_db_lock);
+ 	_ecm_db_mapping_ref(mi);
+-	spin_unlock_bh(&ecm_db_lock);
+ }
+ EXPORT_SYMBOL(ecm_db_mapping_ref);
+ 
+@@ -360,20 +369,36 @@
+  * ecm_db_mapping_deref()
+  *	Release ref to mapping, possibly removing it from the database and destroying it.
+  */
++static void ecm_db_mapping_rcu_free(struct rcu_head *rcu)
++{
++	struct ecm_db_mapping_instance *mi = container_of(rcu, struct ecm_db_mapping_instance, rcu);
++
++	DEBUG_CLEAR_MAGIC(mi);
++	kmem_cache_free(ecm_db_mapping_cache, mi);
++}
++
+ int ecm_db_mapping_deref(struct ecm_db_mapping_instance *mi)
+ {
+ #if (DEBUG_LEVEL >= 1)
+ 	int dir;
+ #endif
++	int refs;
++	bool was_inserted;
++
+ 	DEBUG_CHECK_MAGIC(mi, ECM_DB_MAPPING_INSTANCE_MAGIC, "%px: magic failed\n", mi);
+ 
++	refs = ecm_db_atomic_dec_unless_one(&mi->refs);
++	if (likely(refs > 0)) {
++		DEBUG_TRACE("%px: mapping deref %d\n", mi, refs);
++		return refs;
++	}
++
+ 	spin_lock_bh(&ecm_db_lock);
+-	mi->refs--;
+-	DEBUG_TRACE("%px: mapping deref %d\n", mi, mi->refs);
+-	DEBUG_ASSERT(mi->refs >= 0, "%px: ref wrap\n", mi);
++	refs = atomic_dec_return(&mi->refs);
++	DEBUG_TRACE("%px: mapping deref %d\n", mi, refs);
++	DEBUG_ASSERT(refs >= 0, "%px: ref wrap\n", mi);
+ 
+-	if (mi->refs > 0) {
+-		int refs = mi->refs;
++	if (unlikely(refs > 0)) {
+ 		spin_unlock_bh(&ecm_db_lock);
+ 		return refs;
+ 	}
+@@ -390,7 +415,8 @@
+ 	/*
+ 	 * Remove from database if inserted
+ 	 */
+-	if (!mi->flags & ECM_DB_MAPPING_FLAGS_INSERTED) {
++	was_inserted = !!(mi->flags & ECM_DB_MAPPING_FLAGS_INSERTED);
++	if (!was_inserted) {
+ 		spin_unlock_bh(&ecm_db_lock);
+ 	} else {
+ 		struct ecm_db_listener_instance *li;
+@@ -411,19 +437,9 @@
+ 		mi->next = NULL;
+ 
+ 		/*
+-		 * Unlink it from the mapping hash table
++		 * Unlink it from the mapping hash table (RCU-safe)
+ 		 */
+-		if (!mi->hash_prev) {
+-			DEBUG_ASSERT(ecm_db_mapping_table[mi->hash_index] == mi, "%px: hash table bad\n", mi);
+-			ecm_db_mapping_table[mi->hash_index] = mi->hash_next;
+-		} else {
+-			mi->hash_prev->hash_next = mi->hash_next;
+-		}
+-		if (mi->hash_next) {
+-			mi->hash_next->hash_prev = mi->hash_prev;
+-		}
+-		mi->hash_next = NULL;
+-		mi->hash_prev = NULL;
++		hlist_del_rcu(&mi->hash_node);
+ 		ecm_db_mapping_table_lengths[mi->hash_index]--;
+ 		DEBUG_ASSERT(ecm_db_mapping_table_lengths[mi->hash_index] >= 0, "%px: invalid table len %d\n", mi, ecm_db_mapping_table_lengths[mi->hash_index]);
+ 
+@@ -482,19 +498,23 @@
+ 	}
+ 
+ 	/*
+-	 * We can now destroy the instance
++	 * Defer free via RCU if this instance was published in the hash table.
+ 	 */
+-	DEBUG_CLEAR_MAGIC(mi);
+-	kfree(mi);
++	if (likely(was_inserted)) {
++		call_rcu(&mi->rcu, ecm_db_mapping_rcu_free);
++	} else {
++		DEBUG_CLEAR_MAGIC(mi);
++		kmem_cache_free(ecm_db_mapping_cache, mi);
++	}
+ 
+ 	/*
+ 	 * Decrease global mapping count
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	ecm_db_mapping_count--;
+-	DEBUG_ASSERT(ecm_db_mapping_count >= 0, "%px: mapping count wrap\n", mi);
+-	spin_unlock_bh(&ecm_db_lock);
+-
++	{
++		int _cnt = atomic_dec_return(&ecm_db_mapping_count);
++		DEBUG_ASSERT(_cnt >= 0, "%px: count wrap\n", mi);
++		(void)_cnt;
++	}
+ 	return 0;
+ }
+ EXPORT_SYMBOL(ecm_db_mapping_deref);
+@@ -507,6 +527,7 @@
+  */
+ struct ecm_db_mapping_instance *ecm_db_mapping_find_and_ref(ip_addr_t address, int port)
+ {
++	uint32_t hash_val;
+ 	ecm_db_mapping_hash_t hash_index;
+ 	struct ecm_db_mapping_instance *mi;
+ 
+@@ -515,30 +536,26 @@
+ 	/*
+ 	 * Compute the hash chain index and prepare to walk the chain
+ 	 */
+-	hash_index = ecm_db_mapping_generate_hash_index(address, port);
++	hash_val = ecm_db_mapping_generate_hash_val(address, (uint32_t)port);
++	hash_index = ecm_db_mapping_hash_index_from_val(hash_val);
+ 
+ 	/*
+ 	 * Iterate the chain looking for a mapping with matching details
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	mi = ecm_db_mapping_table[hash_index];
+-	while (mi) {
+-		if (mi->port != port) {
+-			mi = mi->hash_next;
++	rcu_read_lock();
++	hlist_for_each_entry_rcu(mi, &ecm_db_mapping_table[hash_index], hash_node) {
++		if (unlikely(mi->port != port ||
++			     !ECM_IP_ADDR_MATCH(mi->addr, address))) {
+ 			continue;
+ 		}
+ 
+-		if (!ECM_IP_ADDR_MATCH(mi->host->address, address)) {
+-			mi = mi->hash_next;
+-			continue;
++		if (likely(atomic_inc_not_zero(&mi->refs))) {
++			rcu_read_unlock();
++			DEBUG_TRACE("Mapping found %px\n", mi);
++			return mi;
+ 		}
+-
+-		_ecm_db_mapping_ref(mi);
+-		spin_unlock_bh(&ecm_db_lock);
+-		DEBUG_TRACE("Mapping found %px\n", mi);
+-		return mi;
+ 	}
+-	spin_unlock_bh(&ecm_db_lock);
++	rcu_read_unlock();
+ 	DEBUG_TRACE("Mapping not found\n");
+ 	return NULL;
+ }
+@@ -617,7 +634,6 @@
+ 	ecm_db_mapping_hash_t hash_index;
+ 	struct ecm_db_listener_instance *li;
+ 
+-	spin_lock_bh(&ecm_db_lock);
+ 	DEBUG_CHECK_MAGIC(mi, ECM_DB_MAPPING_INSTANCE_MAGIC, "%px: magic failed\n", mi);
+ 	DEBUG_CHECK_MAGIC(hi, ECM_DB_HOST_INSTANCE_MAGIC, "%px: magic failed\n", hi);
+ 	DEBUG_ASSERT(!(mi->flags & ECM_DB_MAPPING_FLAGS_INSERTED), "%px: inserted\n", mi);
+@@ -632,7 +648,6 @@
+ 		     !mi->conn_count[ECM_DB_OBJ_DIR_FROM_NAT] && !mi->conn_count[ECM_DB_OBJ_DIR_TO_NAT],
+ 		     "%px: connection count errors\n", mi);
+ #endif
+-	spin_unlock_bh(&ecm_db_lock);
+ 
+ 	mi->arg = arg;
+ 	mi->final = final;
+@@ -640,13 +655,14 @@
+ 	/*
+ 	 * Compute hash table position for insertion
+ 	 */
+-	hash_index = ecm_db_mapping_generate_hash_index(hi->address, port);
++	hash_index = ecm_db_mapping_hash_index_from_val(ecm_db_mapping_generate_hash_val(hi->address, (uint32_t)port));
+ 	mi->hash_index = hash_index;
+ 
+ 	/*
+-	 * Record port
++	 * Record port and materialized host address
+ 	 */
+ 	mi->port = port;
++	ECM_IP_ADDR_COPY(mi->addr, hi->address);
+ 
+ 	/*
+ 	 * Mapping takes a ref to the host
+@@ -658,7 +674,7 @@
+ 	 * Set time
+ 	 */
+ 	spin_lock_bh(&ecm_db_lock);
+-	mi->time_added = ecm_db_time;
++	mi->time_added = READ_ONCE(ecm_db_time);
+ 
+ 	/*
+ 	 * Record the mapping is inserted
+@@ -678,12 +694,7 @@
+ 	/*
+ 	 * Insert mapping into the mappings hash table
+ 	 */
+-	mi->hash_prev = NULL;
+-	mi->hash_next = ecm_db_mapping_table[hash_index];
+-	if (ecm_db_mapping_table[hash_index]) {
+-		ecm_db_mapping_table[hash_index]->hash_prev = mi;
+-	}
+-	ecm_db_mapping_table[hash_index] = mi;
++	hlist_add_head_rcu(&mi->hash_node, &ecm_db_mapping_table[hash_index]);
+ 	ecm_db_mapping_table_lengths[hash_index]++;
+ 	DEBUG_ASSERT(ecm_db_mapping_table_lengths[hash_index] > 0, "%px: invalid table len %d\n", hi, ecm_db_mapping_table_lengths[hash_index]);
+ 
+@@ -770,32 +781,25 @@
+ {
+ 	struct ecm_db_mapping_instance *mi;
+ 
+-	mi = (struct ecm_db_mapping_instance *)kzalloc(sizeof(struct ecm_db_mapping_instance), GFP_ATOMIC | __GFP_NOWARN);
++	mi = kmem_cache_zalloc(ecm_db_mapping_cache, GFP_ATOMIC | __GFP_NOWARN);
+ 	if (!mi) {
+ 		DEBUG_WARN("Alloc failed\n");
+ 		return NULL;
+ 	}
+ 
+-	mi->refs = 1;
++	atomic_set(&mi->refs, 1);
+ 	DEBUG_SET_MAGIC(mi, ECM_DB_MAPPING_INSTANCE_MAGIC);
+ 
+ 	/*
+ 	 * Alloc operation must be atomic to ensure thread and module can be held
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-
+-	/*
+-	 * If the event processing thread is terminating then we cannot create new instances
+-	 */
+-	if (ecm_db_terminate_pending) {
+-		spin_unlock_bh(&ecm_db_lock);
++	if (unlikely(READ_ONCE(ecm_db_terminate_pending))) {
+ 		DEBUG_WARN("Thread terminating\n");
+-		kfree(mi);
++		kmem_cache_free(ecm_db_mapping_cache, mi);
+ 		return NULL;
+ 	}
+ 
+-	ecm_db_mapping_count++;
+-	spin_unlock_bh(&ecm_db_lock);
++	atomic_inc(&ecm_db_mapping_count);
+ 
+ 	DEBUG_TRACE("Mapping created %px\n", mi);
+ 	return mi;
+@@ -808,20 +812,32 @@
+ bool ecm_db_mapping_init(struct dentry *dentry)
+ {
+ 	if (!ecm_debugfs_create_u32("mapping_count", S_IRUGO, dentry,
+-					(u32 *)&ecm_db_mapping_count)) {
++					(u32 *)&ecm_db_mapping_count.counter)) {
+ 		DEBUG_ERROR("Failed to create ecm db mapping count file in debugfs\n");
+ 		return false;
+ 	}
+ 
+-	ecm_db_mapping_table = vzalloc(sizeof(struct ecm_db_mapping_instance *) * ECM_DB_MAPPING_HASH_SLOTS);
++	ecm_db_mapping_cache = kmem_cache_create("ecm_db_mapping",
++						 sizeof(struct ecm_db_mapping_instance),
++						 0, SLAB_HWCACHE_ALIGN, NULL);
++	if (!ecm_db_mapping_cache) {
++		DEBUG_ERROR("Failed to create ecm_db_mapping slab cache\n");
++		return false;
++	}
++
++	ecm_db_mapping_table = vzalloc(sizeof(struct hlist_head) * ECM_DB_MAPPING_HASH_SLOTS);
+ 	if (!ecm_db_mapping_table) {
+ 		DEBUG_ERROR("Failed to allocate virtual memory for ecm_db_mapping_table\n");
++		kmem_cache_destroy(ecm_db_mapping_cache);
++		ecm_db_mapping_cache = NULL;
+ 		return false;
+ 	}
+ 
+ 	ecm_db_mapping_table_lengths = vzalloc(sizeof(int) * ECM_DB_MAPPING_HASH_SLOTS);
+ 	if (!ecm_db_mapping_table_lengths) {
+ 		DEBUG_ERROR("Failed to allocate virtual memory for ecm_db_mapping_table_lengths\n");
++		kmem_cache_destroy(ecm_db_mapping_cache);
++		ecm_db_mapping_cache = NULL;
+ 		vfree(ecm_db_mapping_table);
+ 		return false;
+ 	}
+@@ -836,4 +852,8 @@
+ {
+ 	vfree(ecm_db_mapping_table_lengths);
+ 	vfree(ecm_db_mapping_table);
++	if (ecm_db_mapping_cache) {
++		kmem_cache_destroy(ecm_db_mapping_cache);
++		ecm_db_mapping_cache = NULL;
++	}
+ }
+--- a/ecm_db/ecm_db_mapping.h
++++ b/ecm_db/ecm_db_mapping.h
+@@ -25,15 +25,22 @@
+  * struct ecm_db_mapping_instance
+  */
+ struct ecm_db_mapping_instance {
+-	struct ecm_db_mapping_instance *next;				/* Next instance in global list */
+-	struct ecm_db_mapping_instance *prev;				/* Previous instance in global list */
+-
+-	struct ecm_db_mapping_instance *hash_next;			/* Next mapping in the chain of mappings */
+-	struct ecm_db_mapping_instance *hash_prev;			/* previous mapping in the chain of mappings */
+-
++	/* Cache line 0: hot RCU mapping lookup fields without chasing host pointer */
++	struct hlist_node hash_node;					/* 16B RCU hash chain linkage */
++	int port;							/* RO: The port number on the host - only applicable for mapping protocols that are port based */
++	atomic_t refs;							/* Atomic reference count */
++	ip_addr_t addr;							/* RO: Materialized host IP address */
++	uint32_t flags;
+ 	uint32_t time_added;						/* RO: DB time stamp when the connection was added into the database */
++
++	union {
++		struct {
++			struct ecm_db_mapping_instance *next;		/* Next instance in global list */
++			struct ecm_db_mapping_instance *prev;		/* Previous instance in global list */
++		};
++		struct rcu_head rcu;					/* Deferred RCU free after unlink */
++	};
+ 	struct ecm_db_host_instance *host;				/* The host to which this mapping relates */
+-	int port;							/* RO: The port number on the host - only applicable for mapping protocols that are port based */
+ 
+ #ifdef ECM_DB_XREF_ENABLE
+ 	/*
+@@ -75,8 +82,6 @@
+ 
+ 	ecm_db_mapping_final_callback_t final;				/* Callback to owner when object is destroyed */
+ 	void *arg;							/* Argument returned to owner in callbacks */
+-	uint32_t flags;
+-	int refs;							/* Integer to trap we never go negative */
+ 	ecm_db_mapping_hash_t hash_index;
+ #if (DEBUG_LEVEL > 0)
+ 	uint16_t magic;
+--- a/ecm_db/ecm_db_node.c
++++ b/ecm_db/ecm_db_node.c
+@@ -27,6 +27,8 @@
+ #include <linux/debugfs.h>
+ #include <linux/pkt_sched.h>
+ #include <linux/string.h>
++#include <linux/slab.h>
++#include <linux/rculist.h>
+ #include <linux/random.h>
+ #include <net/route.h>
+ #include <net/ip.h>
+@@ -78,11 +80,12 @@
+  * Node hash table
+  */
+ #define ECM_DB_NODE_HASH_SLOTS 32768
+-static struct ecm_db_node_instance **ecm_db_node_table;
++static struct hlist_head *ecm_db_node_table;
+ 							/* Slots of the node hash table */
+ static int *ecm_db_node_table_lengths;
+ 							/* Tracks how long each chain is */
+-static int ecm_db_node_count = 0;			/* Number of nodes allocated */
++static atomic_t ecm_db_node_count = ATOMIC_INIT(0);			/* Number of nodes allocated */
++static struct kmem_cache *ecm_db_node_cache;
+ 
+ /*
+  * Node flags
+@@ -109,7 +112,7 @@
+  */
+ int _ecm_db_node_count_get(void)
+ {
+-	return ecm_db_node_count;
++	return atomic_read(&ecm_db_node_count);
+ }
+ 
+ /*
+@@ -117,10 +120,11 @@
+  */
+ void _ecm_db_node_ref(struct ecm_db_node_instance *ni)
+ {
++	int refs;
+ 	DEBUG_CHECK_MAGIC(ni, ECM_DB_NODE_INSTANCE_MAGIC, "%px: magic failed\n", ni);
+-	ni->refs++;
+-	DEBUG_TRACE("%px: node ref %d\n", ni, ni->refs);
+-	DEBUG_ASSERT(ni->refs > 0, "%px: ref wrap\n", ni);
++	refs = atomic_inc_return(&ni->refs);
++	DEBUG_TRACE("%px: node ref %d\n", ni, refs);
++	DEBUG_ASSERT(refs > 0, "%px: ref wrap\n", ni);
+ }
+ 
+ /*
+@@ -128,9 +132,7 @@
+  */
+ void ecm_db_node_ref(struct ecm_db_node_instance *ni)
+ {
+-	spin_lock_bh(&ecm_db_lock);
+ 	_ecm_db_node_ref(ni);
+-	spin_unlock_bh(&ecm_db_lock);
+ }
+ EXPORT_SYMBOL(ecm_db_node_ref);
+ 
+@@ -225,20 +227,36 @@
+  * ecm_db_node_deref()
+  *	Deref a node.  Removing it on the last ref and destroying it.
+  */
++static void ecm_db_node_rcu_free(struct rcu_head *rcu)
++{
++	struct ecm_db_node_instance *ni = container_of(rcu, struct ecm_db_node_instance, rcu);
++
++	DEBUG_CLEAR_MAGIC(ni);
++	kmem_cache_free(ecm_db_node_cache, ni);
++}
++
+ int ecm_db_node_deref(struct ecm_db_node_instance *ni)
+ {
+ #if (DEBUG_LEVEL >= 1)
+ 	int dir;
+ #endif
++	int refs;
++	bool was_inserted;
++
+ 	DEBUG_CHECK_MAGIC(ni, ECM_DB_NODE_INSTANCE_MAGIC, "%px: magic failed\n", ni);
+ 
++	refs = ecm_db_atomic_dec_unless_one(&ni->refs);
++	if (likely(refs > 0)) {
++		DEBUG_TRACE("%px: node deref %d\n", ni, refs);
++		return refs;
++	}
++
+ 	spin_lock_bh(&ecm_db_lock);
+-	ni->refs--;
+-	DEBUG_TRACE("%px: node deref %d\n", ni, ni->refs);
+-	DEBUG_ASSERT(ni->refs >= 0, "%px: ref wrap\n", ni);
++	refs = atomic_dec_return(&ni->refs);
++	DEBUG_TRACE("%px: node deref %d\n", ni, refs);
++	DEBUG_ASSERT(refs >= 0, "%px: ref wrap\n", ni);
+ 
+-	if (ni->refs > 0) {
+-		int refs = ni->refs;
++	if (unlikely(refs > 0)) {
+ 		spin_unlock_bh(&ecm_db_lock);
+ 		return refs;
+ 	}
+@@ -254,7 +272,8 @@
+ 	/*
+ 	 * Remove from database if inserted
+ 	 */
+-	if (!ni->flags & ECM_DB_NODE_FLAGS_INSERTED) {
++	was_inserted = !!(ni->flags & ECM_DB_NODE_FLAGS_INSERTED);
++	if (!was_inserted) {
+ 		spin_unlock_bh(&ecm_db_lock);
+ 	} else {
+ 		struct ecm_db_listener_instance *li;
+@@ -275,19 +294,9 @@
+ 		ni->next = NULL;
+ 
+ 		/*
+-		 * Link out of hash table
++		 * Link out of hash table (RCU-safe)
+ 		 */
+-		if (!ni->hash_prev) {
+-			DEBUG_ASSERT(ecm_db_node_table[ni->hash_index] == ni, "%px: hash table bad\n", ni);
+-			ecm_db_node_table[ni->hash_index] = ni->hash_next;
+-		} else {
+-			ni->hash_prev->hash_next = ni->hash_next;
+-		}
+-		if (ni->hash_next) {
+-			ni->hash_next->hash_prev = ni->hash_prev;
+-		}
+-		ni->hash_next = NULL;
+-		ni->hash_prev = NULL;
++		hlist_del_rcu(&ni->hash_node);
+ 		ecm_db_node_table_lengths[ni->hash_index]--;
+ 		DEBUG_ASSERT(ecm_db_node_table_lengths[ni->hash_index] >= 0, "%px: invalid table len %d\n", ni, ecm_db_node_table_lengths[ni->hash_index]);
+ 
+@@ -346,19 +355,23 @@
+ 	}
+ 
+ 	/*
+-	 * We can now destroy the instance
++	 * Defer free via RCU if this instance was published in the hash table.
+ 	 */
+-	DEBUG_CLEAR_MAGIC(ni);
+-	kfree(ni);
++	if (likely(was_inserted)) {
++		call_rcu(&ni->rcu, ecm_db_node_rcu_free);
++	} else {
++		DEBUG_CLEAR_MAGIC(ni);
++		kmem_cache_free(ecm_db_node_cache, ni);
++	}
+ 
+ 	/*
+ 	 * Decrease global node count
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	ecm_db_node_count--;
+-	DEBUG_ASSERT(ecm_db_node_count >= 0, "%px: node count wrap\n", ni);
+-	spin_unlock_bh(&ecm_db_lock);
+-
++	{
++		int _cnt = atomic_dec_return(&ecm_db_node_count);
++		DEBUG_ASSERT(_cnt >= 0, "%px: count wrap\n", ni);
++		(void)_cnt;
++	}
+ 	return 0;
+ }
+ EXPORT_SYMBOL(ecm_db_node_deref);
+@@ -398,25 +411,19 @@
+ 	/*
+ 	 * Iterate the chain looking for a host with matching details
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	ni = ecm_db_node_table[hash_index];
+-	while (ni) {
+-		if (memcmp(ni->address, address, ETH_ALEN)) {
+-			ni = ni->hash_next;
++	rcu_read_lock();
++	hlist_for_each_entry_rcu(ni, &ecm_db_node_table[hash_index], hash_node) {
++		if (ni->iface != ii || memcmp(ni->address, address, ETH_ALEN)) {
+ 			continue;
+ 		}
+ 
+-		if (ni->iface != ii) {
+-			ni = ni->hash_next;
+-			continue;
++		if (likely(atomic_inc_not_zero(&ni->refs))) {
++			rcu_read_unlock();
++			DEBUG_TRACE("node found %px\n", ni);
++			return ni;
+ 		}
+-
+-		_ecm_db_node_ref(ni);
+-		spin_unlock_bh(&ecm_db_lock);
+-		DEBUG_TRACE("node found %px\n", ni);
+-		return ni;
+ 	}
+-	spin_unlock_bh(&ecm_db_lock);
++	rcu_read_unlock();
+ 	DEBUG_TRACE("Node not found\n");
+ 	return NULL;
+ }
+@@ -439,7 +446,7 @@
+ 	hash_index = ecm_db_node_generate_hash_index(address);
+ 
+ 	spin_lock_bh(&ecm_db_lock);
+-	ni = ecm_db_node_table[hash_index];
++	ni = hlist_entry_safe(ecm_db_node_table[hash_index].first, struct ecm_db_node_instance, hash_node);
+ 	if (ni) {
+ 		_ecm_db_node_ref(ni);
+ 	}
+@@ -459,7 +466,7 @@
+ 	DEBUG_CHECK_MAGIC(ni, ECM_DB_NODE_INSTANCE_MAGIC, "%px: magic failed", ni);
+ 
+ 	spin_lock_bh(&ecm_db_lock);
+-	nin = ni->hash_next;
++	nin = hlist_entry_safe(ni->hash_node.next, struct ecm_db_node_instance, hash_node);
+ 	if (nin) {
+ 		_ecm_db_node_ref(nin);
+ 	}
+@@ -497,7 +504,6 @@
+ 	ecm_db_node_hash_t hash_index;
+ 	struct ecm_db_listener_instance *li;
+ 
+-	spin_lock_bh(&ecm_db_lock);
+ 	DEBUG_CHECK_MAGIC(ni, ECM_DB_NODE_INSTANCE_MAGIC, "%px: magic failed\n", ni);
+ 	DEBUG_CHECK_MAGIC(ii, ECM_DB_IFACE_INSTANCE_MAGIC, "%px: magic failed\n", ii);
+ 	DEBUG_ASSERT(address, "%px: address null\n", ni);
+@@ -510,7 +516,6 @@
+ 	}
+ #endif
+ #endif
+-	spin_unlock_bh(&ecm_db_lock);
+ 
+ 	memcpy(ni->address, address, ETH_ALEN);
+ 	ni->arg = arg;
+@@ -543,19 +548,14 @@
+ 	/*
+ 	 * Insert into the hash chain
+ 	 */
+-	ni->hash_prev = NULL;
+-	ni->hash_next = ecm_db_node_table[hash_index];
+-	if (ecm_db_node_table[hash_index]) {
+-		ecm_db_node_table[hash_index]->hash_prev = ni;
+-	}
+-	ecm_db_node_table[hash_index] = ni;
++	hlist_add_head_rcu(&ni->hash_node, &ecm_db_node_table[hash_index]);
+ 	ecm_db_node_table_lengths[hash_index]++;
+ 	DEBUG_ASSERT(ecm_db_node_table_lengths[hash_index] > 0, "%px: invalid table len %d\n", ni, ecm_db_node_table_lengths[hash_index]);
+ 
+ 	/*
+ 	 * Set time of add
+ 	 */
+-	ni->time_added = ecm_db_time;
++	ni->time_added = READ_ONCE(ecm_db_time);
+ 
+ #ifdef ECM_DB_XREF_ENABLE
+ 	/*
+@@ -735,32 +735,25 @@
+ {
+ 	struct ecm_db_node_instance *ni;
+ 
+-	ni = (struct ecm_db_node_instance *)kzalloc(sizeof(struct ecm_db_node_instance), GFP_ATOMIC | __GFP_NOWARN);
++	ni = kmem_cache_zalloc(ecm_db_node_cache, GFP_ATOMIC | __GFP_NOWARN);
+ 	if (!ni) {
+ 		DEBUG_WARN("Alloc failed\n");
+ 		return NULL;
+ 	}
+ 
+-	ni->refs = 1;
++	atomic_set(&ni->refs, 1);
+ 	DEBUG_SET_MAGIC(ni, ECM_DB_NODE_INSTANCE_MAGIC);
+ 
+ 	/*
+ 	 * Alloc operation must be atomic to ensure thread and module can be held
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-
+-	/*
+-	 * If the event processing thread is terminating then we cannot create new instances
+-	 */
+-	if (ecm_db_terminate_pending) {
+-		spin_unlock_bh(&ecm_db_lock);
++	if (unlikely(READ_ONCE(ecm_db_terminate_pending))) {
+ 		DEBUG_WARN("Thread terminating\n");
+-		kfree(ni);
++		kmem_cache_free(ecm_db_node_cache, ni);
+ 		return NULL;
+ 	}
+ 
+-	ecm_db_node_count++;
+-	spin_unlock_bh(&ecm_db_lock);
++	atomic_inc(&ecm_db_node_count);
+ 
+ 	DEBUG_TRACE("Node created %px\n", ni);
+ 	return ni;
+@@ -1209,20 +1202,32 @@
+ bool ecm_db_node_init(struct dentry *dentry)
+ {
+ 	if (!ecm_debugfs_create_u32("node_count", S_IRUGO, dentry,
+-					(u32 *)&ecm_db_node_count)) {
++					(u32 *)&ecm_db_node_count.counter)) {
+ 		DEBUG_ERROR("Failed to create ecm db node count file in debugfs\n");
+ 		return false;
+ 	}
+ 
+-	ecm_db_node_table = vzalloc(sizeof(struct ecm_db_node_instance *) * ECM_DB_NODE_HASH_SLOTS);
++	ecm_db_node_cache = kmem_cache_create("ecm_db_node",
++					      sizeof(struct ecm_db_node_instance),
++					      0, SLAB_HWCACHE_ALIGN, NULL);
++	if (!ecm_db_node_cache) {
++		DEBUG_ERROR("Failed to create ecm_db_node slab cache\n");
++		return false;
++	}
++
++	ecm_db_node_table = vzalloc(sizeof(struct hlist_head) * ECM_DB_NODE_HASH_SLOTS);
+ 	if (!ecm_db_node_table) {
+ 		DEBUG_ERROR("Failed to allocate virtual memory for ecm_db_node_table\n");
++		kmem_cache_destroy(ecm_db_node_cache);
++		ecm_db_node_cache = NULL;
+ 		return false;
+ 	}
+ 
+ 	ecm_db_node_table_lengths = vzalloc(sizeof(int) * ECM_DB_NODE_HASH_SLOTS);
+ 	if (!ecm_db_node_table_lengths) {
+ 		DEBUG_ERROR("Failed to allocate virtual memory for ecm_db_node_table_lengths\n");
++		kmem_cache_destroy(ecm_db_node_cache);
++		ecm_db_node_cache = NULL;
+ 		vfree(ecm_db_node_table);
+ 		return false;
+ 	}
+@@ -1237,4 +1242,8 @@
+ {
+ 	vfree(ecm_db_node_table_lengths);
+ 	vfree(ecm_db_node_table);
++	if (ecm_db_node_cache) {
++		kmem_cache_destroy(ecm_db_node_cache);
++		ecm_db_node_cache = NULL;
++	}
+ }
+--- a/ecm_db/ecm_db_node.h
++++ b/ecm_db/ecm_db_node.h
+@@ -34,10 +34,14 @@
+  * struct ecm_db_node_instance
+  */
+ struct ecm_db_node_instance {
+-	struct ecm_db_node_instance *next;		/* Next instance in global list */
+-	struct ecm_db_node_instance *prev;		/* Previous instance in global list */
+-	struct ecm_db_node_instance *hash_next;		/* Next node in the chain of nodes */
+-	struct ecm_db_node_instance *hash_prev;		/* previous node in the chain of nodes */
++	struct hlist_node hash_node;			/* RCU hash chain linkage */
++	union {
++		struct {
++			struct ecm_db_node_instance *next;	/* Next instance in global list */
++			struct ecm_db_node_instance *prev;	/* Previous instance in global list */
++		};
++		struct rcu_head rcu;			/* Deferred RCU free after unlink */
++	};
+ 	uint8_t address[ETH_ALEN];			/* RO: MAC Address of this node */
+ 
+ #ifdef ECM_DB_XREF_ENABLE
+@@ -76,7 +80,7 @@
+ 	ecm_db_node_final_callback_t final;		/* Callback to owner when object is destroyed */
+ 	void *arg;					/* Argument returned to owner in callbacks */
+ 	uint8_t flags;
+-	int refs;					/* Integer to trap we never go negative */
++	atomic_t refs;					/* Atomic reference count */
+ 	ecm_db_node_hash_t hash_index;
+ #if (DEBUG_LEVEL > 0)
+ 	uint16_t magic;
+--- a/ecm_db/ecm_db_timer.c
++++ b/ecm_db/ecm_db_timer.c
+@@ -75,7 +75,8 @@
+ /*
+  * Timers and cleanup
+  */
+-uint32_t ecm_db_time = 0;					/* Time in seconds since start */
++uint32_t ecm_db_time = 0;
++DEFINE_SPINLOCK(ecm_db_timer_lock);					/* Time in seconds since start */
+ 								/* Timer groups */
+ static struct timer_list ecm_db_timer;				/* Timer to drive timer groups */
+ 
+@@ -127,7 +128,7 @@
+ 	/*
+ 	 * No longer a part of a timer group
+ 	 */
+-	tge->group = ECM_DB_TIMER_GROUPS_MAX;
++	WRITE_ONCE(tge->group, ECM_DB_TIMER_GROUPS_MAX);
+ 	return true;
+ }
+ 
+@@ -138,9 +139,9 @@
+ bool ecm_db_timer_group_entry_remove(struct ecm_db_timer_group_entry *tge)
+ {
+ 	bool res;
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ecm_db_timer_lock);
+ 	res = _ecm_db_timer_group_entry_remove(tge);
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ecm_db_timer_lock);
+ 	return res;
+ }
+ EXPORT_SYMBOL(ecm_db_timer_group_entry_remove);
+@@ -158,9 +159,9 @@
+ 	/*
+ 	 * Set group
+ 	 */
+-	tge->group = tg;
++	WRITE_ONCE(tge->group, tg);
+ 	timer_group = &ecm_db_timer_groups[tge->group];
+-	tge->timeout = timer_group->time + ecm_db_time;
++	WRITE_ONCE(tge->timeout, timer_group->time + READ_ONCE(ecm_db_time));
+ 
+ 	/*
+ 	 * Insert into a timer group at the head (as this is now touched)
+@@ -190,13 +191,13 @@
+  */
+ bool ecm_db_timer_group_entry_reset(struct ecm_db_timer_group_entry *tge, ecm_db_timer_group_t tg)
+ {
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ecm_db_timer_lock);
+ 
+ 	/*
+ 	 * Remove it from its current group, if any
+ 	 */
+ 	if (!_ecm_db_timer_group_entry_remove(tge)) {
+-		spin_unlock_bh(&ecm_db_lock);
++		spin_unlock_bh(&ecm_db_timer_lock);
+ 		return false;
+ 	}
+ 
+@@ -204,7 +205,7 @@
+ 	 * Set new group
+ 	 */
+ 	_ecm_db_timer_group_entry_set(tge, tg);
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ecm_db_timer_lock);
+ 	return true;
+ }
+ EXPORT_SYMBOL(ecm_db_timer_group_entry_reset);
+@@ -215,9 +216,9 @@
+  */
+ void ecm_db_timer_group_entry_set(struct ecm_db_timer_group_entry *tge, ecm_db_timer_group_t tg)
+ {
+-	spin_lock_bh(&ecm_db_lock);
++	spin_lock_bh(&ecm_db_timer_lock);
+ 	_ecm_db_timer_group_entry_set(tge, tg);
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ecm_db_timer_lock);
+ }
+ EXPORT_SYMBOL(ecm_db_timer_group_entry_set);
+ 
+@@ -228,7 +229,7 @@
+ void ecm_db_timer_group_entry_init(struct ecm_db_timer_group_entry *tge, ecm_db_timer_group_entry_callback_t fn, void *arg)
+ {
+ 	memset(tge, 0, sizeof(struct ecm_db_timer_group_entry));
+-	tge->group = ECM_DB_TIMER_GROUPS_MAX;
++	WRITE_ONCE(tge->group, ECM_DB_TIMER_GROUPS_MAX);
+ 	tge->arg = arg;
+ 	tge->fn = fn;
+ }
+@@ -242,14 +243,27 @@
+ bool ecm_db_timer_group_entry_touch(struct ecm_db_timer_group_entry *tge)
+ {
+ 	struct ecm_db_timer_group *timer_group;
++	ecm_db_timer_group_t cur_tg;
+ 
+-	spin_lock_bh(&ecm_db_lock);
++	/*
++	 * Lockless fast path: ecm_db_time ticks at 1Hz, so if this entry was already
++	 * touched or set during the current second, relinking to head is a no-op.
++	 */
++	cur_tg = READ_ONCE(tge->group);
++	if (unlikely(cur_tg == ECM_DB_TIMER_GROUPS_MAX)) {
++		return false;
++	}
++	if (likely(READ_ONCE(tge->timeout) == ecm_db_timer_groups[cur_tg].time + READ_ONCE(ecm_db_time))) {
++		return true;
++	}
++
++	spin_lock_bh(&ecm_db_timer_lock);
+ 
+ 	/*
+ 	 * If not in a timer group then do nothing
+ 	 */
+ 	if (tge->group == ECM_DB_TIMER_GROUPS_MAX) {
+-		spin_unlock_bh(&ecm_db_lock);
++		spin_unlock_bh(&ecm_db_timer_lock);
+ 		return false;
+ 	}
+ 
+@@ -265,8 +279,8 @@
+ 		/*
+ 		 * Already at the head, just update the time
+ 		 */
+-		tge->timeout = timer_group->time + ecm_db_time;
+-		spin_unlock_bh(&ecm_db_lock);
++		WRITE_ONCE(tge->timeout, timer_group->time + READ_ONCE(ecm_db_time));
++		spin_unlock_bh(&ecm_db_timer_lock);
+ 		return true;
+ 	}
+ 
+@@ -293,12 +307,12 @@
+ 	/*
+ 	 * Link in to head.
+ 	 */
+-	tge->timeout = timer_group->time + ecm_db_time;
++	WRITE_ONCE(tge->timeout, timer_group->time + READ_ONCE(ecm_db_time));
+ 	tge->prev = NULL;
+ 	tge->next = timer_group->head;
+ 	timer_group->head->prev = tge;
+ 	timer_group->head = tge;
+-	spin_unlock_bh(&ecm_db_lock);
++	spin_unlock_bh(&ecm_db_timer_lock);
+ 	return true;
+ }
+ EXPORT_SYMBOL(ecm_db_timer_group_entry_touch);
+@@ -324,7 +338,7 @@
+ 		 * The group tail tracks the oldest entry so that is what we examine.
+ 		 */
+ 		timer_group = &ecm_db_timer_groups[i];
+-		spin_lock_bh(&ecm_db_lock);
++		spin_lock_bh(&ecm_db_timer_lock);
+ 		while (timer_group->tail) {
+ 			struct ecm_db_timer_group_entry *tge;
+ 
+@@ -350,19 +364,17 @@
+ 				timer_group->head = NULL;
+ 			}
+ 			timer_group->tail = tge->prev;
+-			tge->group = ECM_DB_TIMER_GROUPS_MAX;
+-			spin_unlock_bh(&ecm_db_lock);
++			WRITE_ONCE(tge->group, ECM_DB_TIMER_GROUPS_MAX);
++			spin_unlock_bh(&ecm_db_timer_lock);
+ 			expired++;
+ 			DEBUG_TRACE("%px: Expired\n", tge);
+ 			tge->fn(tge->arg);
+-			spin_lock_bh(&ecm_db_lock);
++			spin_lock_bh(&ecm_db_timer_lock);
+ 		}
+-		spin_unlock_bh(&ecm_db_lock);
++		spin_unlock_bh(&ecm_db_timer_lock);
+ 	}
+ 
+-	spin_lock_bh(&ecm_db_lock);
+-	time_now = ecm_db_time;
+-	spin_unlock_bh(&ecm_db_lock);
++	time_now = READ_ONCE(ecm_db_time);
+ 	DEBUG_TRACE("Timer groups check end %u, expired count %u\n", time_now, expired);
+ 	return expired;
+ }
+@@ -373,11 +385,7 @@
+  */
+ uint32_t ecm_db_time_get(void)
+ {
+-	uint32_t time_now;
+-	spin_lock_bh(&ecm_db_lock);
+-	time_now = ecm_db_time;
+-	spin_unlock_bh(&ecm_db_lock);
+-	return time_now;
++	return READ_ONCE(ecm_db_time);
+ }
+ EXPORT_SYMBOL(ecm_db_time_get);
+ 
+@@ -397,9 +405,8 @@
+ 	/*
+ 	 * Increment timer.
+ 	 */
+-	spin_lock_bh(&ecm_db_lock);
+-	timer = ++ecm_db_time;
+-	spin_unlock_bh(&ecm_db_lock);
++	timer = READ_ONCE(ecm_db_time) + 1;
++	WRITE_ONCE(ecm_db_time, timer);
+ 	DEBUG_TRACE("Garbage timer tick %d\n", timer);
+ 
+ 	/*
+--- a/ecm_db/ecm_db_timer.h
++++ b/ecm_db/ecm_db_timer.h
+@@ -17,7 +17,8 @@
+ /*
+  * Timers and cleanup
+  */
+-extern uint32_t ecm_db_time;	/* Time in seconds since start */
++extern uint32_t ecm_db_time;
++extern spinlock_t ecm_db_timer_lock;	/* Time in seconds since start */
+ 
+ /*
+  * struct ecm_db_timer_group
+--- a/frontends/cmn/ecm_ipv4.c
++++ b/frontends/cmn/ecm_ipv4.c
+@@ -793,18 +793,20 @@
+ 	/*
+ 	 * Add mapping into the database, atomically to avoid races creating the same thing
+ 	 */
+-	spin_lock_bh(&ecm_ipv4_lock);
+-	mi = ecm_db_mapping_find_and_ref(addr, port);
+-	if (mi) {
+-		spin_unlock_bh(&ecm_ipv4_lock);
+-		ecm_db_mapping_deref(nmi);
+-		ecm_db_host_deref(hi);
+-		return mi;
+-	}
+-
+-	ecm_db_mapping_add(nmi, hi, port, NULL, nmi);
++	{
++		uint32_t insert_bucket;
++		ecm_db_mapping_insert_lock(addr, port, &insert_bucket);
++		mi = ecm_db_mapping_find_and_ref(addr, port);
++		if (mi) {
++			ecm_db_mapping_insert_unlock(insert_bucket);
++			ecm_db_mapping_deref(nmi);
++			ecm_db_host_deref(hi);
++			return mi;
++		}
+ 
+-	spin_unlock_bh(&ecm_ipv4_lock);
++		ecm_db_mapping_add(nmi, hi, port, NULL, nmi);
++		ecm_db_mapping_insert_unlock(insert_bucket);
++	}
+ 
+ 	/*
+ 	 * Don't need the host instance now - the mapping maintains a reference to it now.
+@@ -2293,7 +2295,7 @@
+ 	DEBUG_INFO("ECM CMN IPv4 Module exit\n");
+ 
+ 	spin_lock_bh(&ecm_ipv4_lock);
+-	ecm_ipv4_terminate_pending = true;
++	WRITE_ONCE(ecm_ipv4_terminate_pending, true);
+ 	spin_unlock_bh(&ecm_ipv4_lock);
+ 
+ 	/*
+--- a/frontends/cmn/ecm_ported_ipv4.c
++++ b/frontends/cmn/ecm_ported_ipv4.c
+@@ -398,17 +398,11 @@
+ 		/*
+ 		 * Before we attempt to create the connection are we being terminated?
+ 		 */
+-		spin_lock_bh(&ecm_ipv4_lock);
+-		if (ecm_ipv4_terminate_pending) {
+-			spin_unlock_bh(&ecm_ipv4_lock);
++		if (unlikely(READ_ONCE(ecm_ipv4_terminate_pending))) {
+ 			DEBUG_WARN("Terminating\n");
+ 			ecm_stats_v4_inc(ECM_STATS_V4_EXCEPTION_PORTED, ECM_STATS_V4_EXCEPTION_PORTED_ECM_IN_TERMINATING_STATE);
+-			/*
+-			 * As we are terminating we just allow the packet to pass - it's no longer our concern
+-			 */
+ 			return NF_ACCEPT;
+ 		}
+-		spin_unlock_bh(&ecm_ipv4_lock);
+ 
+ 		/*
+ 		 * Does this connection have a conntrack entry?
+@@ -778,41 +772,35 @@
+ 		 * We *could* end up creating more than one connection instance for the same actual connection.
+ 		 * To guard against this we now perform a mutex'd lookup of the connection + add once more - another cpu may have created it before us.
+ 		 */
+-		spin_lock_bh(&ecm_ipv4_lock);
+-		ci = ecm_db_connection_find_and_ref(ip_src_addr, ip_dest_addr, protocol, src_port, dest_port);
+-		if (ci) {
+-			/*
+-			 * Another cpu created the same connection before us - use the one we just found
+-			 */
+-			spin_unlock_bh(&ecm_ipv4_lock);
+-			ecm_db_connection_deref(nci);
+-		} else {
++		{
+ 			ecm_db_timer_group_t tg;
+ 			ecm_tracker_sender_state_t src_state;
+ 			ecm_tracker_sender_state_t dest_state;
+ 			ecm_tracker_connection_state_t state;
+ 			struct ecm_tracker_instance *ti;
++			uint32_t insert_bucket;
+ 
+ 			/*
+-			 * Ask tracker for timer group to set the connection to initially.
++			 * Query tracker timer group outside any lock (dci is private to nci).
+ 			 */
+ 			ti = dci->tracker_get_and_ref(dci);
+ 			ti->state_get(ti, &src_state, &dest_state, &state, &tg);
+ 			ti->deref(ti);
+ 
+-			/*
+-			 * Add the new connection we created into the database
+-			 * NOTE: assign to a short timer group for now - it is the assigned classifiers responsibility to do this
+-			 */
+-			ecm_db_connection_add(nci, mi, ni,
+-					4, protocol, ecm_dir,
+-					NULL /* final callback */,
+-					tg, is_routed, nci);
+-
+-			spin_unlock_bh(&ecm_ipv4_lock);
+-
+-			ci = nci;
+-			DEBUG_INFO("%px: New ported connection created\n", ci);
++			ecm_db_connection_insert_lock(ip_src_addr, src_port, ip_dest_addr, dest_port, protocol, &insert_bucket);
++			ci = ecm_db_connection_find_and_ref(ip_src_addr, ip_dest_addr, protocol, src_port, dest_port);
++			if (ci) {
++				ecm_db_connection_insert_unlock(insert_bucket);
++				ecm_db_connection_deref(nci);
++			} else {
++				ecm_db_connection_add(nci, mi, ni,
++						4, protocol, ecm_dir,
++						NULL /* final callback */,
++						tg, is_routed, nci);
++				ecm_db_connection_insert_unlock(insert_bucket);
++				ci = nci;
++				DEBUG_INFO("%px: New ported connection created\n", ci);
++			}
+ 		}
+ 
+ 		/*

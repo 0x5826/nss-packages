@@ -104,9 +104,9 @@ enable_rps() {
   set_affinity "nss_queue2"                 1 2
   set_affinity "nss_queue3"                 0 2
 
-  # NSS Core 0 : 2 nss sos/queues to last core
-  set_affinity "nss_empty_buf_sos"          0 1
-  set_affinity "nss_empty_buf_queue"        0 1
+  # NSS Core 0 : offload empty buffer reclaim IRQs off CPU0 (aligned with S93smp_affinity)
+  set_affinity "nss_empty_buf_sos"          3 1
+  set_affinity "nss_empty_buf_queue"        2 1
 
   # NSS Core 1 : 1 nss sos to last core
   set_affinity "nss_empty_buf_sos"          3 2
