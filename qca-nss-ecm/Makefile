@@ -16,7 +16,8 @@ PKG_FLAGS:=nonshared
 PKG_BUILD_FLAGS:=gc-sections lto
 
 PKG_CONFIG_DEPENDS:= \
-	CONFIG_NSS_DRV_PPPOE_ENABLE
+	CONFIG_NSS_DRV_PPPOE_ENABLE \
+	CONFIG_PACKAGE_kmod-rmnet-nss
 
 include $(INCLUDE_DIR)/kernel.mk
 include $(INCLUDE_DIR)/package.mk
@@ -192,7 +193,7 @@ ifneq ($(CONFIG_PACKAGE_kmod-bonding),)
 ECM_MAKE_OPTS+=ECM_INTERFACE_BOND_ENABLE=y
 endif
 
-ifneq ($(CONFIG_PACKAGE_kmod-qmi_wwan_q),)
+ifneq ($(CONFIG_PACKAGE_kmod-qmi_wwan_q)$(CONFIG_PACKAGE_kmod-rmnet-nss),)
 ECM_MAKE_OPTS+=ECM_INTERFACE_RAWIP_ENABLE=y
 endif
 
