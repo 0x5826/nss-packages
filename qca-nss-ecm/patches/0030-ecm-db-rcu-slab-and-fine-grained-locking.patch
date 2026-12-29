@@ -3408,3 +3408,47 @@ Consolidates ECM database hot-path optimizations into a single maintainable patc
  		}
  
  		/*
+--- a/frontends/sfe/ecm_sfe_ipv4.c
++++ b/frontends/sfe/ecm_sfe_ipv4.c
+@@ -382,7 +382,7 @@
+ 		 * conditions
+ 		 */
+ 		if ((!sync->flow_tx_packet_count && !sync->return_tx_packet_count)
+-				|| (ci->flags & ECM_DB_CONNECTION_FLAGS_DEFUNCT_CT_DESTROYED)) {
++				|| (atomic_read(&ci->flags) & ECM_DB_CONNECTION_FLAGS_DEFUNCT_CT_DESTROYED)) {
+ 			ecm_front_end_connection_deref(feci);
+ 			ecm_db_connection_deref(ci);
+ 			return;
+--- a/frontends/sfe/ecm_sfe_ipv6.c
++++ b/frontends/sfe/ecm_sfe_ipv6.c
+@@ -376,7 +376,7 @@
+ 		 * destroyed again
+ 		 */
+ 		if ((!sync->flow_tx_packet_count && !sync->return_tx_packet_count)
+-				|| (ci->flags & ECM_DB_CONNECTION_FLAGS_DEFUNCT_CT_DESTROYED)) {
++				|| (atomic_read(&ci->flags) & ECM_DB_CONNECTION_FLAGS_DEFUNCT_CT_DESTROYED)) {
+ 			ecm_front_end_connection_deref(feci);
+ 			ecm_db_connection_deref(ci);
+ 			return;
+--- a/frontends/ppe/ecm_ppe_ipv4.c
++++ b/frontends/ppe/ecm_ppe_ipv4.c
+@@ -360,7 +360,7 @@
+ 		 * destroyed again
+ 		 */
+ 		if ((!sync->flow_tx_packet_count && !sync->return_tx_packet_count)
+-				|| (ci->flags & ECM_DB_CONNECTION_FLAGS_DEFUNCT_CT_DESTROYED)) {
++				|| (atomic_read(&ci->flags) & ECM_DB_CONNECTION_FLAGS_DEFUNCT_CT_DESTROYED)) {
+ 			ecm_front_end_connection_deref(feci);
+ 			ecm_db_connection_deref(ci);
+ 			return;
+--- a/frontends/ppe/ecm_ppe_ipv6.c
++++ b/frontends/ppe/ecm_ppe_ipv6.c
+@@ -356,7 +356,7 @@
+ 		 * destroyed again
+ 		 */
+ 		if ((!sync->flow_tx_packet_count && !sync->return_tx_packet_count)
+-				|| (ci->flags & ECM_DB_CONNECTION_FLAGS_DEFUNCT_CT_DESTROYED)) {
++				|| (atomic_read(&ci->flags) & ECM_DB_CONNECTION_FLAGS_DEFUNCT_CT_DESTROYED)) {
+ 			ecm_front_end_connection_deref(feci);
+ 			ecm_db_connection_deref(ci);
+ 			return;

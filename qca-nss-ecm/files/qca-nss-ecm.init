@@ -68,17 +68,6 @@ get_front_end_mode() {
   esac
 }
 
-disable_packet_steering() {
-  uci -q set network.globals.packet_steering=0 && uci commit network.globals.packet_steering
-  uci -q del network.globals.steering_flows    && uci commit network.globals.steering_flows
-
-  if [ -e "/usr/libexec/platform/packet-steering.sh" ]; then
-    /usr/libexec/platform/packet-steering.sh 0
-  else
-    /usr/libexec/network/packet-steering.uc -l 0 0
-  fi
-}
-
 disable_bridge_filtering() {
   sysctl_update net.bridge.bridge-nf-call-arptables 0
   sysctl_update net.bridge.bridge-nf-call-iptables 0
