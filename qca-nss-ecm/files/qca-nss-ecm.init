@@ -176,17 +176,14 @@ unload_ecm() {
 
 service_triggers() {
   procd_add_reload_trigger "network"
-  procd_add_reload_trigger "packet_steering"
 }
 
 reload_service() {
-  disable_packet_steering
+  :
 }
 
 start_service() {
   load_ecm
-
-  disable_packet_steering
 
   # Only enable bridge filtering if using deprecated fw3
   if [ ! -r /sbin/fw4 ]; then
